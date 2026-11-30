@@ -175,6 +175,15 @@ def test_prefixed_chains():
     assert scan(data, config=ScanConfig(**ONLY)).results == ()
 
 
+def test_prefixed_chains_ignore_ascii_text_with_newlines():
+    text = b"Header\r\n\nabcdefghij\nklmnopqrst\n\r\n\tabcdefghi\nfirst line\nnext lines\nlast line.\n"
+    config = ScanConfig(prefixed_chains=True, **ONLY)
+    assert scan(b"\x00" + text + b"\x00", config=config).results == ()
+    assert scan(text, config=config).results == ()
+    framed = b"\x00\x05Hello\x0aabcdefghij\x0aklmnopqrst\x00"  # a non-text length byte: a genuine chain
+    assert values(scan(framed, config=config)) == ["Hello", "abcdefghij", "klmnopqrst"]
+
+
 def test_relaxed_counted_accepts_dump_copies():
     header, buffer = build_counted_unicode("\\Device\\Afd", buffer_address=0x1040)
     dirty = header[:4] + b"\xcc\xcc\xcc\xcc" + header[8:]

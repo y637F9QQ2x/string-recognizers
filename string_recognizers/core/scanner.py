@@ -80,6 +80,7 @@ MAX_HEAP_REFCOUNT = 1 << 20
 #: A chain needs at least this many consecutive length-prefixed strings.
 MIN_CHAIN = 3
 _MAX_CHAIN = 4096
+_TEXT_RUN = re.compile(rb"[\x09\x0a\x0d\x20-\x7e]*")  # a chain spanning only this is plain text, not a chain
 _MAX_RTTI_ENTRIES = 1024
 # Delphi VMT slot offsets (relative to the VMT pointer): self pointer, type info, field table, method table,
 # class name.  32-bit: Delphi 2009 and later, Delphi 2007 and earlier.  64-bit: the layout of current compilers
@@ -600,13 +601,15 @@ def _scan_chains(reader: ByteReader, base: int, config: ScanConfig,
             if pos < covered:
                 continue
             chain: List[RecognizedString] = []
+            start = pos
             while len(chain) < _MAX_CHAIN:
                 entry = _chain_entry(reader, pos, width, encoding, units, base, config)
                 if entry is None:
                     break
                 chain.append(entry)
                 pos = entry.end - base
-            if len(chain) >= MIN_CHAIN and any(len(entry.value) >= need for entry in chain):
+            if len(chain) >= MIN_CHAIN and any(len(entry.value) >= need for entry in chain) and not \
+                    _TEXT_RUN.fullmatch(reader.data, start, pos):
                 out += [_with_details(entry, ("source", "chain")) for entry in chain]
                 covered = pos
     return out
