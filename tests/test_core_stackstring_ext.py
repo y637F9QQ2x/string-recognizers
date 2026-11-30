@@ -1,0 +1,207 @@
+"""Key, word and chained operations, directives, automatic decode detection and overwritten stack buffers."""
+
+import random
+
+import pytest
+
+from string_recognizers.core import stackstring
+from string_recognizers.core.errors import ParseError
+from string_recognizers.core.stackstring import (DIRECTIVES, KEY_OPCODES, OPCODES, StackWrite, assemble_stack_history,
+                                                 compile_opcodes, decode_bytes, encode_bytes, format_opcodes,
+                                                 guess_decoding, invert_opcodes, operation_names, parse_opcodes,
+                                                 rank_decodings, recover_stack_strings, recover_stack_strings_auto)
+
+# --------------------------------------------------------------------------- new operations
+
+
+@pytest.mark.parametrize("ops, data, expected", [
+    ([("xor_key", (0x12, 0x34))], b"\x12\x34\x12\x35", b"\x00\x00\x00\x01"),
+    ([("add_key", (1, 2, 3))], bytes(5), b"\x01\x02\x03\x01\x02"),
+    ([("sub_key", (1,))], b"\x00\x05", b"\xff\x04"),
+    ([("xor_mul_index", 3)], bytes(4), b"\x00\x03\x06\x09"),
+    ([("xor_mul_index", 0x80)], bytes(3), b"\x00\x80\x00"),
+    ([("xor16", 0x1234)], b"\x34\x12\x00\x00\x07", b"\x00\x00\x34\x12\x07"),  # odd trailing byte untouched
+    ([("add16", 1)], b"\xff\xff\x01\x00", b"\x00\x00\x02\x00"),
+    ([("sub16", 1)], b"\x00\x00", b"\xff\xff"),
+    ([("chain_xor", 0x10)], b"\x11\x22\x33", b"\x01\x33\x11"),
+    ([("running_xor", 0x10)], b"\x11\x22\x33", b"\x01\x23\x10"),
+    ([("skip", 2), ("xor_index", 0)], b"\xaa\xbb\x00\x00\x00", b"\xaa\xbb\x00\x01\x02"),
+    ([("per_string", 0), ("xor_index", 0)], b"\x00\x00\x00\x00\x00\x00", b"\x00\x00\x00\x00\x00\x00"),
+    ([("per_string", 0), ("add_index", 0)], b"\x01\x01\x00\x01\x01", b"\x01\x02\x00\x01\x02"),
+    ([("skip", 0)], b"same", b"same"),
+    ([("xor_const", 1), ("xor16", 0x0101), ("chain_xor", 0), ("add", 1)], b"\x00\x00", b"\x01\x01"),
+])
+def test_new_operation_semantics(ops, data, expected):
+    assert decode_bytes(ops, data) == expected
+
+
+def test_key_period_tables_match_the_direct_loop(monkeypatch):
+    rng = random.Random(1)
+    data = bytes(rng.randrange(256) for _ in range(9000))
+    ops = [("xor_key", (1, 2, 3, 4, 5, 6, 7)), ("add_index", 3), ("rol", 1)]
+    direct = decode_bytes(ops, data)
+    monkeypatch.setattr(stackstring, "DIRECT_LIMIT", 100)
+    assert stackstring.decode_bytes(ops, data) == direct  # period lcm(7, 256) = 1792 residue tables
+    long_key = [("xor_key", tuple(range(1, 30)))]  # lcm(29, 256) is above the table limit: byte by byte
+    assert stackstring.decode_bytes(long_key + [("xor_index", 0)], data) == bytes(
+        b ^ (i % 29 + 1) ^ (i & 0xFF) for i, b in enumerate(data))
+
+
+def test_inverses_of_every_operation():
+    rng = random.Random(2)
+    plain = bytes(rng.randrange(256) for _ in range(301))
+    for ops in ([("xor_key", (9, 8, 7))], [("add_key", (200, 1))], [("sub_key", (3,))], [("xor16", 0xBEEF)],
+                [("add16", 0x1234)], [("sub16", 0xFFFF)], [("chain_xor", 5)], [("running_xor", 0)],
+                [("xor_mul_index", 7), ("skip", 3)], [("add_key", (1, 2)), ("chain_xor", 1), ("xor16", 3)]):
+        assert decode_bytes(ops, encode_bytes(ops, plain)) == plain, ops
+    assert invert_opcodes([("add_key", (1,)), ("skip", 2), ("chain_xor", 4)]) == (
+        ("running_xor", 4), ("sub_key", (1,)), ("skip", 2))
+
+
+def test_compile_validates_keys_and_directives():
+    assert compile_opcodes([("xor_key", b"ab"), ("XOR_BYTES", [1, 2])]) == (("xor_key", (97, 98)),
+                                                                           ("xor_key", (1, 2)))
+    for bad, message in [([("xor_key", ())], "1 to 256"), ([("xor_key", (256,))], "0..255"),
+                         ([("xor_key", (True,))], "0..255"), ([("xor_key", 5)], "1 to 256"),
+                         ([("xor_key", tuple(range(257)))], "1 to 256"), ([("skip", -1)], "outside"),
+                         ([("per_string", 1)], "outside"), ([("skip", 1), ("skip", 2)], "given twice"),
+                         ([("xor16", 0x10000)], "outside"), ([("frobnicate", 1)], "valid: xor_const")]:
+        with pytest.raises(ParseError, match=message):
+            compile_opcodes(bad)
+
+
+# --------------------------------------------------------------------------- text form
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("xor_key 0x12 0x34 0x56", (("xor_key", (0x12, 0x34, 0x56)),)),
+    ("xor_key(0x12, 0x34); add 1", (("xor_key", (0x12, 0x34)), ("add", 1))),
+    ("xor_key [1, 2,3]", (("xor_key", (1, 2, 3)),)),
+    ('xor_key "Key;,!"', (("xor_key", tuple(b"Key;,!")),)),
+    ("add_key = 7", (("add_key", (7,)),)),
+    ("sub_key 'é'", (("sub_key", (0xE9,)),)),
+    ("xor_key '中'", (("xor_key", tuple("中".encode("utf-8"))),)),
+    ("xor16 0x1234\nadd16 5, sub16(0xffff)", (("xor16", 0x1234), ("add16", 5), ("sub16", 0xFFFF))),
+    ("chain_xor; running_xor 3", (("chain_xor", 0), ("running_xor", 3))),
+    ("skip 0x10; per_string; xor_mul_index 3", (("skip", 16), ("per_string", 0), ("xor_mul_index", 3))),
+])
+def test_parse_new_forms(text, expected):
+    assert parse_opcodes(text) == expected
+    assert parse_opcodes(format_opcodes(expected)) == expected
+
+
+@pytest.mark.parametrize("text, message", [
+    ("xor_key", "needs an operand"), ("xor_key 0x1234", "0-255"), ('xor_key ""', "empty"),
+    ("add 'x'", "takes a number"), ("xor_key [1, 2", "unbalanced"), ("xor_key (1, 2]", "unbalanced"),
+    ("xor_key 1 zz", "cannot parse"), ("add=", "cannot parse"), ("add3", "unknown operation 'add3'"),
+    ("skip", "needs an operand"), ("xor_key ()", "cannot parse"), ("add#1", "cannot parse"),
+    ("12", "cannot parse"),
+])
+def test_parse_new_errors(text, message):
+    with pytest.raises(ParseError, match=message):
+        parse_opcodes(text)
+
+
+def test_unknown_names_list_the_valid_ones():
+    with pytest.raises(ParseError) as error:
+        parse_opcodes("xr 1")
+    for name in ("xor_const", "xor_index", "xor_key", "xor16", "chain_xor", "skip", "per_string"):
+        assert name in str(error.value)
+    assert set(operation_names()) == set(OPCODES) | KEY_OPCODES | set(DIRECTIVES)
+    assert format_opcodes([("xor_key", (1, 255)), ("skip", 0x20), ("xor16", 7)]) == (
+        "xor_key 0x01 0xff; skip 0x20; xor16 0x0007")
+
+
+# --------------------------------------------------------------------------- automatic detection
+
+
+@pytest.mark.parametrize("plain", [b"cmd.exe /c whoami\x00", b"http://evil.example/payload.bin\x00",
+                                   b"GetProcAddress\x00", "wide text here".encode("utf-16-le") + b"\x00\x00",
+                                   b"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\x00"])
+@pytest.mark.parametrize("ops", [[("xor_const", 0x37)], [("xor_const", 0x5A)], [("add", 5)], [("xor_index", 3)],
+                                 [("add_index", 9)], [("xor_const", 0x20)], [("xor_const", 0xAA)]])
+def test_guess_decoding_finds_single_key_encodings(plain, ops):
+    encoded = encode_bytes(ops, plain)
+    guess = guess_decoding(encoded)
+    assert guess is not None and decode_bytes(guess.ops, encoded) == plain
+    assert guess.coverage >= len(plain.rstrip(b"\x00")) - 1 and guess.quality > guess.baseline_quality
+
+
+def test_guess_decoding_rejects_text_and_noise():
+    assert guess_decoding(b"already plain text\x00") is None
+    assert guess_decoding(b"") is None and guess_decoding(b"\x00\x00\x00") is None
+    rng = random.Random(3)
+    false_positives = sum(1 for _ in range(150)
+                          if guess_decoding(bytes(rng.randrange(256) for _ in range(rng.randint(8, 96)))))
+    assert false_positives == 0
+
+
+def test_rank_decodings_options_and_samples():
+    encoded = encode_bytes([("xor_const", 0x41)], (b"some text here\x00" * 3000))
+    ranked = rank_decodings(encoded, limit=2)
+    assert ranked[0].ops == (("xor_const", 0x41),) and len(ranked) <= 2
+    assert ranked[0].coverage <= stackstring.GUESS_SAMPLE_BYTES  # ranked on a sample
+    assert rank_decodings(encode_bytes([("add", 3)], b"abc\x00"), min_length=4) == ()  # too short
+    with pytest.raises(ValueError):
+        rank_decodings(b"x", limit=0)
+    with pytest.raises(ValueError):
+        rank_decodings(b"x", min_printable_ratio=2)
+    with pytest.raises(TypeError):
+        rank_decodings("text")  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- overwritten stack buffers
+
+
+def _writes(offset, text, address):
+    data = text + b"\x00"
+    return [StackWrite(offset + i, data[i:i + 4], address + i) for i in range(0, len(data), 4)]
+
+
+def test_reused_buffer_keeps_the_overwritten_string():
+    writes = _writes(-0x40, b"first secret", 0x1000) + _writes(-0x40, b"second one", 0x2000)
+    final, overwritten = assemble_stack_history(writes)
+    assert [b.data for b in final] == [b"second one\x00t\x00"]
+    assert [b.data for b in overwritten] == [b"first secret\x00"]
+    found = recover_stack_strings(writes)
+    assert [(s.value, s.overwritten, s.address) for s in found] == [
+        ("second one", False, 0x2000), ("first secret", True, 0x1000)]
+
+
+def test_identical_overlapping_and_terminator_writes_are_not_versions():
+    # clang-style overlapping stores of the same bytes, a terminator written over the last character and a
+    # zeroed buffer filled afterwards do not create overwritten versions.
+    writes = [StackWrite(-0x20, b"abcdefgh", 1), StackWrite(-0x1B, b"fghijk\x00\x00", 2),
+              StackWrite(-0x14, b"\x00", 3), StackWrite(-0x60, bytes(8), 4), StackWrite(-0x60, b"later!\x00\x00", 5)]
+    final, overwritten = assemble_stack_history(writes)
+    assert overwritten == () and len(final) == 2
+    assert [s.value for s in recover_stack_strings(writes)] == ["later!", "abcdefghijk"]
+
+
+def test_history_cap_and_duplicates(monkeypatch):
+    monkeypatch.setattr(stackstring, "MAX_SNAPSHOTS", 2)
+    writes = []
+    for index, word in enumerate((b"aaaa", b"bbbb", b"cccc", b"dddd", b"aaaa", b"eeee")):
+        writes += _writes(-0x10, word, 0x100 * (index + 1))
+    _final, overwritten = stackstring.assemble_stack_history(writes)
+    assert [b.data for b in overwritten] == [b"aaaa\x00", b"bbbb\x00"]
+    found = stackstring.recover_stack_strings(writes)
+    assert [(s.value, s.overwritten) for s in found] == [("eeee", False), ("aaaa", True), ("bbbb", True)]
+    with pytest.raises(ValueError):
+        assemble_stack_history([], max_bytes=0)
+
+
+def test_recover_stack_strings_auto():
+    secret = encode_bytes([("xor_const", 0x5A)], b"VirtualAllocEx\x00")
+    plain = b"plain stack text\x00"
+    writes = ([StackWrite(-0x80 + i, secret[i:i + 4], 0x1000 + i) for i in range(0, len(secret), 4)]
+              + [StackWrite(-0x20 + i, plain[i:i + 4], 0x2000 + i) for i in range(0, len(plain), 4)])
+    strings, decodings = recover_stack_strings_auto(writes)
+    assert [(s.value, s.decoded) for s in strings] == [("VirtualAllocEx", True), ("plain stack text", False)]
+    assert [(d.offset, d.length, d.guess.ops) for d in decodings] == [(-0x80, len(secret),
+                                                                       (("xor_const", 0x5A),))]
+    reused = _writes(-0x40, encode_bytes([("add", 7)], b"first payload"), 0x10) + _writes(
+        -0x40, encode_bytes([("add", 7)], b"second payload"), 0x20)
+    strings, decodings = recover_stack_strings_auto(reused)
+    assert {(s.value, s.overwritten) for s in strings} >= {("second payload", False), ("first payload", True)}
+    assert recover_stack_strings_auto([]) == ((), ())

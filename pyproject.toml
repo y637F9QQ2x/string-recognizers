@@ -1,0 +1,11 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -q"
+
+[tool.coverage.run]
+source = ["string_recognizers"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 90

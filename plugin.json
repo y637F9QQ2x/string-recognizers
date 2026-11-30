@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "String Recognizers",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Finds Delphi, BSTR, UNICODE_STRING, std::string and stack strings, also in HLIL",
+  "longdescription": "Recognizes strings stored in layouts a plain string search misses, annotates them and renders them in the decompiler.\n\n**Layouts:** Delphi AnsiString / UnicodeString / ShortString literals and RTTI names, 64-bit Free Pascal strings, BSTRs, UNICODE_STRING / ANSI_STRING, PE string tables (RT_STRING), std::string / std::wstring (MSVC, libstdc++, libc++), length-prefixed strings (8/16/32/64-bit, ULEB128), and stack strings built with constant stores.\n\n**Commands** (Plugins > String Recognizers):\n\n* *Scan View* - background scan of the readable segments; adds comments, char arrays and structure types, stores the result and shows a report with clickable addresses. *Scan View (Report Only)* previews without changing anything; *Annotate Last Scan Results* applies the preview later.\n* *Recognize String at Address* - every layout at the cursor, or behind the constants of the instruction there.\n* *Recover Stack Strings*, *Decode Stack Strings...*, *Decode Stack Strings (Auto-Detect)*, *Recover Stack Strings (All Functions)* - rebuild (and decode) the strings a function writes onto its stack.\n* *Decode Selection...* / *Decode Selection (Auto-Detect)* - decode bytes with xor / add / rotate / index / key / 16-bit operations, entered or detected.\n* *Show Last Scan Report*, *Export Last Scan...* (CSV / JSON), *Clear Annotations...*.\n\n**Defaults:** scans look for Delphi literals and RTTI names, UNICODE_STRING / ANSI_STRING and PE string tables; BSTR, ShortString, std::string, heap-string and chain scans are opt-in. The ANSI code page comes from the PE resources unless set. Decompiler rendering is on (pointer and pointer-sized integer constants).\n\n**Annotations:** every comment line starts with `[SR] `; rerunning replaces the plugin's lines and keeps yours. *Clear Annotations...* removes the plugin's comment lines and tags and, if you choose, the data variables it defined that you have not changed and the structure types it defined that nothing else uses. Every command is one undo step.\n\nEverything runs locally; no network access, no telemetry. See the README for the layouts, settings and limits.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}

@@ -1,0 +1,942 @@
+"""Find recognizable strings in a byte buffer, at one address, or behind one pointer.
+
+:func:`scan` searches a buffer for the kinds enabled in :class:`ScanConfig`:
+
+* Delphi AnsiString / UnicodeString literals -- every ``refCnt = -1``
+  (``FF FF FF FF``) followed by a valid length, characters and terminator;
+  with ``fpc`` also 64-bit Free Pascal literals (``Ref = -1`` as eight
+  ``FF`` bytes); with ``delphi_heap`` also heap strings (``refCnt`` >= 0),
+  anchored on the ``codePage`` / ``elemSize`` header fields;
+* Delphi RTTI (``delphi_rtti``) -- class VMTs found by their ``vmtSelfPtr``
+  (a pointer to the VMT itself), whose class name, type information,
+  published fields and published methods are ShortStrings of any length;
+* ``UNICODE_STRING`` / ``ANSI_STRING`` structures at pointer-aligned
+  addresses whose ``Buffer`` points at readable, plausible text that is
+  NUL-terminated inside ``MaximumLength`` or fills it exactly (both checks
+  and the zero 64-bit padding are dropped with ``relaxed_counted``);
+* BSTRs -- a 4-byte-aligned even byte length followed by that many bytes of
+  UTF-16LE text and a two-byte NUL (any script), plus unaligned runs of
+  UTF-16LE text with Latin-1 code units preceded by their byte length;
+* Delphi ShortStrings -- RTTI-style names (identifiers, dotted unit names,
+  generic instantiations) preceded by a length byte that is not itself
+  printable ASCII, so lengths 32-126 are found only through RTTI or in
+  chains;
+* chains (``prefixed_chains``) of three or more consecutive 8-bit
+  length-prefixed strings or 16-bit code-unit-count-prefixed UTF-16LE
+  strings (the ``RT_STRING`` table format);
+* ``std::basic_string`` objects at pointer-aligned addresses.
+
+Every candidate must also pass :func:`~.scoring.is_plausible_text`; the
+UTF-16 text of scanned BSTRs and ``UNICODE_STRING`` s must not be
+single-byte data read two bytes at a time (:func:`misread_ascii`).  When
+results overlap, the higher-priority kind wins (order of :data:`PRIORITY`).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import re
+import struct
+from bisect import bisect_left
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
+
+from . import bstr, delphi, prefixed, stdstring, winstructs
+from .encodings import CODEPAGES, code_unit_size, normalize_encoding
+from .errors import ParseError
+from .limits import (HARD_MAX_BYTES, check_base, check_bool, check_byteorder, check_min_length, check_offset,
+                     check_ptrsize, check_ratio)
+from .models import RecognizedString
+from .reader import MAX_ADDRESS, ByteReader, BytesLike, FlatMemory, Memory, check_int, read_exact
+from .scoring import DEFAULT_MAX_SCRIPTS, is_plausible_text, score_text
+
+__all__ = [
+    "PRIORITY",
+    "ScanConfig",
+    "ScanOutcome",
+    "recognize_at",
+    "recognize_pointer",
+    "resolve_overlaps",
+    "misread_ascii",
+    "result_origin",
+    "scan",
+]
+
+#: Overlap resolution and ranking order (earlier wins).
+PRIORITY = ("delphi-unicode", "delphi-ansi", "unicode-string", "ansi-string", "bstr", "std-string", "std-u16string",
+            "std-u32string", "delphi-short", "u32-prefixed", "u16-prefixed", "u8-prefixed", "u64-prefixed",
+            "uleb128-prefixed")
+_RANK = MappingProxyType({kind: index for index, kind in enumerate(PRIORITY)})
+_CANCEL_EVERY = 4096
+_LITERAL_REFCOUNT = b"\xff\xff\xff\xff"
+_FPC_LITERAL_REFCOUNT = b"\xff" * 8
+_LATIN1_UTF16_UNIT = rb"(?:[\x09\x0a\x0d\x20-\x7e\xa0-\xff]\x00)"
+_EVEN_BYTE = b"[" + b"".join(re.escape(bytes((value,))) for value in range(0, 256, 2)) + b"]"
+# RTTI-style names: identifiers, dotted unit names and generic instantiations (TList<System.Integer>).
+_IDENTIFIER_RUN = rb"[A-Za-z_@][0-9A-Za-z_.<>,@$]{%d,}"
+#: Heap reference counts above this are not believed.
+MAX_HEAP_REFCOUNT = 1 << 20
+#: A chain needs at least this many consecutive length-prefixed strings.
+MIN_CHAIN = 3
+_MAX_CHAIN = 4096
+_MAX_RTTI_ENTRIES = 1024
+# Delphi VMT slot offsets (relative to the VMT pointer): self pointer, type info, field table, method table,
+# class name.  32-bit: Delphi 2009 and later, Delphi 2007 and earlier.  64-bit: the layout of current compilers
+# (vmtSelfPtr = -200, seen in Delphi 11/12 executables) and the 22-slot layout of the first 64-bit compilers.
+_VMT_LAYOUTS = MappingProxyType({
+    4: ((-88, -72, -68, -64, -56), (-76, -60, -56, -52, -44)),
+    8: ((-200, -168, -160, -152, -136), (-176, -144, -136, -128, -112)),
+})
+_TK_CLASS = 7  # TTypeKind.tkClass
+_PLAUSIBLE_TYPE_KINDS = range(0, 23)
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _check_char_sizes(value: object) -> Tuple[int, ...]:
+    if not isinstance(value, tuple) or not value:
+        raise TypeError("std_char_sizes must be a non-empty tuple of character sizes")
+    for size in value:
+        check_int(size, "std_char_sizes item")
+        if size not in stdstring.CHAR_SIZES:
+            raise ValueError(f"std_char_sizes items must be 1, 2 or 4, not {size}")
+    if len(set(value)) != len(value):
+        raise ValueError("std_char_sizes has duplicates")
+    return value
+
+
+@dataclass(frozen=True)
+class ScanConfig:
+    """What to look for and how strict to be."""
+
+    delphi: bool = True
+    windows_structs: bool = True
+    bstr: bool = False
+    short_strings: bool = False
+    std_strings: bool = False
+    ptrsize: int = 8
+    std_compiler: str = "msvc"
+    min_length: int = 4
+    min_printable_ratio: float = 0.9
+    max_scripts: int = DEFAULT_MAX_SCRIPTS
+    max_string_bytes: int = 64 * 1024
+    max_results: int = 100_000
+    ansi_encoding: str = "cp1252"
+    short_encoding: str = "utf-8"
+    #: Byte order of the target (``std::string`` fields, Delphi / Free Pascal headers, length prefixes).
+    byteorder: str = "little"
+    #: Also look for 64-bit Free Pascal string headers.
+    fpc: bool = False
+    #: Also scan for Delphi heap strings (``refCnt`` >= 0), as found in memory dumps.
+    delphi_heap: bool = False
+    #: Follow Delphi class VMTs to their RTTI names.
+    delphi_rtti: bool = False
+    #: Scan for chains of consecutive length-prefixed strings.
+    prefixed_chains: bool = False
+    #: Memory-dump mode for scanned ``UNICODE_STRING`` / ``ANSI_STRING``: accept nonzero 64-bit padding and
+    #: buffers without a NUL after the text (stack or heap copies).
+    relaxed_counted: bool = False
+    #: Character sizes of the ``std::basic_string`` objects to look for.
+    std_char_sizes: Tuple[int, ...] = (1,)
+    #: Codec of ``OEM_STRING`` text (the decompiler recognizer uses it for pointers typed ``OEM_STRING*``).
+    oem_encoding: str = "cp437"
+
+    def __post_init__(self) -> None:
+        for name in ("delphi", "windows_structs", "bstr", "short_strings", "std_strings", "fpc", "delphi_heap",
+                     "delphi_rtti", "prefixed_chains", "relaxed_counted"):
+            check_bool(getattr(self, name), name)
+        check_ptrsize(self.ptrsize)
+        stdstring.expand_compiler(self.std_compiler)
+        check_min_length(self.min_length)
+        object.__setattr__(self, "min_printable_ratio", check_ratio(self.min_printable_ratio, "min_printable_ratio"))
+        check_int(self.max_scripts, "max_scripts")
+        if self.max_scripts < 0:
+            raise ValueError("max_scripts must not be negative")
+        check_int(self.max_string_bytes, "max_string_bytes")
+        if not 1 <= self.max_string_bytes <= HARD_MAX_BYTES:
+            raise ValueError(f"max_string_bytes must be between 1 and {HARD_MAX_BYTES:#x}")
+        check_int(self.max_results, "max_results")
+        if self.max_results < 1:
+            raise ValueError("max_results must be at least 1")
+        for name in ("ansi_encoding", "short_encoding", "oem_encoding"):
+            canonical = normalize_encoding(getattr(self, name))
+            if code_unit_size(canonical) != 1:
+                raise ValueError(f"{name} must have 1-byte code units, not {canonical}")
+            object.__setattr__(self, name, canonical)
+        check_byteorder(self.byteorder)
+        _check_char_sizes(self.std_char_sizes)
+
+    def plausible(self, text: str, min_length: Optional[int] = None) -> bool:
+        return is_plausible_text(text, min_length=self.min_length if min_length is None else min_length,
+                                 min_printable_ratio=self.min_printable_ratio, max_scripts=self.max_scripts)
+
+
+@dataclass(frozen=True)
+class ScanOutcome:
+    results: Tuple[RecognizedString, ...]
+    truncated: bool = False
+    cancelled: bool = False
+
+
+def _sort_key(result: RecognizedString) -> Tuple[int, int, int, str]:
+    return (result.start, _RANK.get(result.kind, len(PRIORITY)), result.end, result.value)
+
+
+def resolve_overlaps(results: Iterable[RecognizedString]) -> List[RecognizedString]:
+    """Drop exact duplicates and results overlapping a higher-priority one; sorted by start address.
+
+    Kinds are processed in :data:`PRIORITY` order; within one kind the
+    lower start address wins.  ``O(n log n)``.
+    """
+    groups: Dict[int, Dict[Tuple[str, int, int, int], RecognizedString]] = {}
+    for result in results:
+        key = (result.kind, result.start, result.end, result.data_start)
+        groups.setdefault(_RANK.get(result.kind, len(PRIORITY)), {}).setdefault(key, result)
+    taken: List[Tuple[int, int]] = []  # disjoint (start, end) intervals of kept results, sorted
+    kept: List[RecognizedString] = []
+    for rank in sorted(groups):
+        accepted: List[Tuple[int, int]] = []
+        for result in sorted(groups[rank].values(), key=lambda r: (r.start, r.end, r.value)):
+            lo, hi = result.start, max(result.end, result.start + 1)
+            index = bisect_left(taken, (lo,))
+            if (index < len(taken) and taken[index][0] < hi) or (index > 0 and taken[index - 1][1] > lo):
+                continue  # overlaps a higher-priority result
+            if accepted and accepted[-1][1] > lo:
+                continue  # overlaps an earlier result of the same kind
+            accepted.append((lo, hi))
+            kept.append(result)
+        taken = sorted(taken + accepted)  # two sorted runs: a linear merge
+    kept.sort(key=_sort_key)
+    return kept
+
+
+def result_origin(result: RecognizedString) -> int:
+    """Address of the structure a scan found ``result`` through: ``details["origin"]`` (RTTI), else ``start``."""
+    origin = result.detail("origin")
+    return origin if isinstance(origin, int) and not isinstance(origin, bool) else result.start
+
+
+def _with_details(result: RecognizedString, *extra: Tuple[str, object]) -> RecognizedString:
+    return dataclasses.replace(result, details=result.details + tuple(extra))  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- Delphi / Free Pascal
+
+
+def _delphi_at(reader: ByteReader, chars: int, base: int, config: ScanConfig,
+               literal: bool) -> Optional[RecognizedString]:
+    """A literal (``refCnt = -1``; the 32-bit legacy header allowed) or a heap string (header required)."""
+    limit = config.max_string_bytes
+    order = config.byteorder
+    try:
+        return delphi._read_unicode(reader, chars, base, 1, limit, False, literal, order)
+    except ParseError:
+        pass
+    try:
+        return delphi._read_ansi(reader, chars, config.ptrsize, config.ansi_encoding, base, 1, limit, False,
+                                 literal, not literal, order)
+    except ParseError:
+        return None
+
+
+def _fpc_at(reader: ByteReader, chars: int, base: int, config: ScanConfig,
+            literal: bool) -> Optional[RecognizedString]:
+    for legacy in (False, True):
+        try:
+            return delphi._read_fpc64(reader, chars, config.ansi_encoding, base, 1, config.max_string_bytes, False,
+                                      literal, legacy, config.byteorder)
+        except ParseError:
+            continue
+    return None
+
+
+def _scan_delphi(reader: ByteReader, base: int, config: ScanConfig,
+                 cancel: Callable[[], bool]) -> List[RecognizedString]:
+    data = reader.data
+    out: List[RecognizedString] = []
+    fpc = config.fpc and config.ptrsize == 8
+    pos = data.find(_LITERAL_REFCOUNT)
+    checks = 0
+    while pos >= 0:
+        checks += 1
+        if checks % _CANCEL_EVERY == 0 and cancel():
+            raise _Cancelled
+        found = _delphi_at(reader, pos + 8, base, config, True)
+        if found is not None and not config.plausible(found.value):
+            found = None
+        if found is None and fpc and data.startswith(_FPC_LITERAL_REFCOUNT, pos):
+            found = _fpc_at(reader, pos + 16, base, config, True)
+            if found is not None and not config.plausible(found.value):
+                found = None
+        if found is not None:
+            out.append(found)
+            pos = data.find(_LITERAL_REFCOUNT, max(found.end - base, pos + 1))
+        else:
+            pos = data.find(_LITERAL_REFCOUNT, pos + 1)
+    return out
+
+
+def _heap_header_pattern(byteorder: str) -> "re.Pattern[bytes]":
+    order = "big" if byteorder == "big" else "little"
+    codepages = sorted({0, 1, 2, 3, 0xFFFF} | {cp for cp, name in CODEPAGES.items() if code_unit_size(name) == 1})
+    headers = [cp.to_bytes(2, order) + (1).to_bytes(2, order) for cp in codepages]
+    headers.append(delphi.UNICODE_CODEPAGE.to_bytes(2, order) + (2).to_bytes(2, order))
+    return re.compile(b"(?=(?:" + b"|".join(re.escape(h) for h in headers) + b"))")
+
+
+def _scan_delphi_heap(reader: ByteReader, base: int, config: ScanConfig,
+                      cancel: Callable[[], bool]) -> List[RecognizedString]:
+    out: List[RecognizedString] = []
+    fpc = config.fpc and config.ptrsize == 8
+    for count, match in enumerate(_heap_header_pattern(config.byteorder).finditer(reader.data), 1):
+        if count % _CANCEL_EVERY == 0 and cancel():
+            raise _Cancelled
+        header = match.start()
+        candidates = [_delphi_at(reader, header + delphi.HEADER_SIZE, base, config, False)]
+        if fpc:
+            candidates.append(_fpc_at(reader, header + delphi.FPC64_HEADER_SIZE, base, config, False))
+        for found in candidates:
+            if found is None or found.start != base + header:
+                continue
+            refcount = found.detail("refcount")
+            if not isinstance(refcount, int) or refcount >= MAX_HEAP_REFCOUNT:
+                continue
+            if config.plausible(found.value):
+                out.append(found)
+                break
+    return out
+
+
+def _uint_at(memory: Memory, address: int, width: int, byteorder: str = "little") -> Optional[int]:
+    try:  # read_exact refuses negative and out-of-range addresses with ParseError
+        return int.from_bytes(read_exact(memory, address, width), byteorder)
+    except ParseError:
+        return None
+
+
+def _short_at(memory: Memory, address: int, config: ScanConfig, origin: int,
+              role: str) -> Optional[RecognizedString]:
+    first = _try_read(memory, address, 1)
+    if not first or not first[0]:
+        return None
+    window = _try_read(memory, address, 1 + first[0])
+    if window is None:
+        return None
+    try:
+        result = delphi._read_short(ByteReader(window), 0, config.short_encoding, address, 1, False)
+    except ParseError:
+        return None
+    text = result.value
+    if not (text[0].isalpha() or text[0] in "_@") or any(ch.isspace() or not ch.isprintable() for ch in text):
+        return None  # RTTI names are identifiers (letters, digits, '_', '.', generic brackets)
+    if not config.plausible(text, 1):
+        return None
+    return _with_details(result, ("source", "rtti"), ("role", role), ("origin", origin))
+
+
+def _rtti_table_names(memory: Memory, table: int, p: int, config: ScanConfig, origin: int,
+                      fields: bool) -> List[RecognizedString]:
+    """ShortString names of a published field table (``fields``) or method table at ``table``."""
+    out: List[RecognizedString] = []
+    count = _uint_at(memory, table, 2)
+    if not count or count > _MAX_RTTI_ENTRIES:
+        return out
+    pos = table + 2 + (p if fields else 0)  # field tables have a class-table pointer after the count
+    for _ in range(count):
+        if fields:
+            name_at = pos + 6  # FieldOffset (UInt32), TypeIndex (UInt16)
+            name = _short_at(memory, name_at, config, origin, "field")
+            length = _uint_at(memory, name_at, 1)
+            if name is None or length is None:
+                break
+            out.append(name)
+            pos = name_at + 1 + length
+        else:
+            size = _uint_at(memory, pos, 2)  # entry size, including itself
+            name = _short_at(memory, pos + 2 + p, config, origin, "method")
+            if size is None or name is None or size < 2 + p + 1 + (name.end - name.start - 1):
+                break
+            out.append(name)
+            pos += size
+    return out
+
+
+def _rtti_from_vmt(memory: Memory, vmt: int, layout: Tuple[int, ...], config: ScanConfig,
+                   origin: int) -> List[RecognizedString]:
+    p = config.ptrsize
+    _self_ptr, type_info, field_table, method_table, class_name = layout
+    name_ptr = _uint_at(memory, vmt + class_name, p)
+    if not name_ptr:
+        return []
+    name = _short_at(memory, name_ptr, config, origin, "class name")
+    if name is None:
+        return []
+    out = [name]
+    info = _uint_at(memory, vmt + type_info, p)
+    if info and _uint_at(memory, info, 1) == _TK_CLASS:
+        type_name = _short_at(memory, info + 1, config, origin, "type name")
+        if type_name is not None:
+            out.append(type_name)
+    for offset, fields in ((field_table, True), (method_table, False)):
+        table = _uint_at(memory, vmt + offset, p)
+        if table:
+            out += _rtti_table_names(memory, table, p, config, origin, fields)
+    return out
+
+
+def _fpc_vmt_names(memory: Memory, vmt: int, config: ScanConfig, origin: int) -> List[RecognizedString]:
+    """Free Pascal VMT: ``InstanceSize``, ``-InstanceSize``, ``Parent``, ``ClassName`` (PShortString), ..."""
+    p = config.ptrsize
+    name_ptr = _uint_at(memory, vmt + 3 * p, p)
+    if not name_ptr:
+        return []
+    name = _short_at(memory, name_ptr, config, origin, "class name")
+    return [] if name is None else [name]
+
+
+def _scan_rtti(reader: ByteReader, base: int, config: ScanConfig, memory: Memory,
+               cancel: Callable[[], bool]) -> List[RecognizedString]:
+    p = config.ptrsize
+    fmt = "<" + ("Q" if p == 8 else "I")
+    first = (-base) % p
+    count = max(0, (reader.size - first) // p)
+    if not count:
+        return []
+    values = struct.unpack_from(f"<{count}{fmt[1]}", reader.data, first)
+    layouts = {-layout[0]: layout for layout in _VMT_LAYOUTS[p]}
+    origin_base = base + first
+    out: List[RecognizedString] = []
+    mask = (1 << (8 * p)) - 1
+    for index, value in enumerate(values):
+        if index % (_CANCEL_EVERY * 64) == 0 and index and cancel():
+            raise _Cancelled
+        slot = origin_base + p * index
+        layout = layouts.get(value - slot)
+        if layout is not None:
+            out += _rtti_from_vmt(memory, value, layout, config, slot)
+        elif config.fpc and 0 < value < 1 << 24 and index + 1 < count and (value + values[index + 1]) & mask == 0:
+            out += _fpc_vmt_names(memory, slot, config, slot)
+    return out
+
+
+# --------------------------------------------------------------------------- Windows structures, BSTR
+
+
+def misread_ascii(text: str) -> bool:
+    """True for "UTF-16" text that is really single-byte data read two bytes at a time.
+
+    Such text consists of CJK Extension A characters (code units 0x34xx-0x4Dxx: two ASCII bytes such as "4"
+    and "M"), which real text practically never uses, or of characters whose two bytes are both printable
+    ASCII.  Kana (0x3040-0x30FF) and Latin-1 characters are not counted: real Japanese and European text has
+    them in abundance.  Text whose every second character is the same Latin-1 character while the others are
+    not (``"紀G素G"``: the little-endian pointers 0x00477D00, 0x00477D20) is an array of numbers, too.
+    """
+    odd = set(text[1::2])
+    if len(text) >= 4 and len(odd) == 1 and ord(text[1]) < 0x100 and all(ord(ch) >= 0x100 for ch in text[0::2]):
+        return True
+    considered = pairs = 0
+    for ch in text:
+        code = ord(ch)
+        if 0x3400 <= code <= 0x4DBF:
+            return True
+        if code < 0x100 or 0x3040 <= code <= 0x30FF:
+            continue
+        considered += 1
+        if 0x20 <= code & 0xFF <= 0x7E and 0x20 <= code >> 8 <= 0x7E:
+            pairs += 1
+    return considered >= 2 and 4 * pairs >= 3 * considered
+
+
+def _counted_terminated(memory: Memory, result: RecognizedString, unit: int) -> bool:
+    """``MaximumLength`` equals ``Length``, or a NUL follows the text inside ``MaximumLength``."""
+    # The reader guarantees Length <= MaximumLength in whole code units, so a larger maximum has room for a NUL.
+    if result.detail("maximum_length") == result.data_length:
+        return True
+    return _try_read(memory, result.data_start + result.data_length, unit) == b"\x00" * unit
+
+
+def _scan_counted(reader: ByteReader, base: int, config: ScanConfig, memory: Memory,
+                  cancel: Callable[[], bool], bounds: Tuple[int, int]) -> List[RecognizedString]:
+    p = config.ptrsize
+    size = winstructs.struct_size(p)
+    unpack = struct.Struct("<HHIQ" if p == 8 else "<HHI").unpack_from
+    data = reader.data
+    out: List[RecognizedString] = []
+    limit = min(config.max_string_bytes, winstructs.MAX_COUNTED_BYTES)
+    need = max(config.min_length, 1)
+    strict = not config.relaxed_counted
+    lo, hi = bounds
+    for count, offset in enumerate(range((-base) % p, reader.size - size + 1, p)):
+        if count % _CANCEL_EVERY == 0 and count and cancel():
+            raise _Cancelled
+        fields = unpack(data, offset)
+        if p == 8:
+            length, maximum, padding, buffer = fields
+            if padding and strict:
+                continue
+        else:
+            length, maximum, buffer = fields
+        if length == 0 or length > maximum or not lo <= buffer < hi or length > limit:
+            continue
+        result: Optional[RecognizedString] = None
+        if length % 2 == 0 and maximum % 2 == 0 and buffer % 2 == 0 and length >= 2 * need:
+            try:
+                result = winstructs._read(winstructs.KIND_UNICODE, reader, offset, p, base, memory, "utf-16-le", 1,
+                                          limit, False, strict, True)
+            except ParseError:
+                result = None
+            if result is not None and (not config.plausible(result.value) or misread_ascii(result.value)
+                                       or (strict and not _counted_terminated(memory, result, 2))):
+                result = None
+        if result is None and length >= need:
+            try:
+                result = winstructs._read(winstructs.KIND_ANSI, reader, offset, p, base, memory,
+                                          config.ansi_encoding, 1, limit, False, strict, False)
+            except ParseError:
+                result = None
+            if result is not None and (not config.plausible(result.value)
+                                       or (strict and not _counted_terminated(memory, result, 1))):
+                result = None
+        if result is not None:
+            out.append(result)
+    return out
+
+
+def _scan_bstr(reader: ByteReader, base: int, config: ScanConfig,
+               cancel: Callable[[], bool]) -> List[RecognizedString]:
+    need = max(config.min_length, 1)
+    out: List[RecognizedString] = []
+    data = reader.data
+    # Fast path: unaligned runs of Latin-1 UTF-16 text, preceded by their byte length.
+    pattern = re.compile(_LATIN1_UTF16_UNIT + b"{%d,}" % need)
+    for count, match in enumerate(pattern.finditer(data), 1):
+        if count % _CANCEL_EVERY == 0 and cancel():
+            raise _Cancelled
+        start = match.start()
+        if start < 4:
+            continue
+        try:
+            result = bstr._read(reader, start - 4, False, base, 1, config.max_string_bytes, False, True)
+        except ParseError:
+            continue
+        if config.plausible(result.value):
+            out.append(result)
+    # Structural pass: a 4-byte-aligned even length whose terminator lies exactly at the end (any script).
+    limit = config.max_string_bytes
+    high = b"[\\x00-\\xff]\\x00\\x00" if limit <= 0xFFFF else b"[\\x00-\\xff][\\x00-\\xff]\\x00"
+    anchor = re.compile(b"(?=" + _EVEN_BYTE + high + b"(?!\\x00\\x00))", re.S)
+    alignment = (-base) % 4
+    for count, match in enumerate(anchor.finditer(data), 1):
+        if count % _CANCEL_EVERY == 0 and cancel():
+            raise _Cancelled
+        prefix = match.start()
+        if prefix % 4 != alignment:
+            continue
+        nbytes = int.from_bytes(data[prefix:prefix + 4], "little")
+        end = prefix + 4 + nbytes
+        if not 2 * need <= nbytes <= limit or data[end:end + 2] != b"\x00\x00":
+            continue
+        try:
+            result = bstr._read(reader, prefix, False, base, 1, limit, False, True)
+        except ParseError:
+            continue
+        if config.plausible(result.value) and not misread_ascii(result.value):
+            out.append(result)
+    return out
+
+
+# --------------------------------------------------------------------------- ShortStrings and chains
+
+
+def _scan_short(reader: ByteReader, base: int, config: ScanConfig,
+                cancel: Callable[[], bool]) -> List[RecognizedString]:
+    need = max(config.min_length, 1)
+    pattern = re.compile(_IDENTIFIER_RUN % (need - 1))
+    data = reader.data
+    out: List[RecognizedString] = []
+    for count, match in enumerate(pattern.finditer(data), 1):
+        if count % _CANCEL_EVERY == 0 and cancel():
+            raise _Cancelled
+        start = match.start()
+        if start == 0:
+            continue
+        length = data[start - 1]
+        if length < need or length > match.end() - start or 0x20 <= length <= 0x7E:
+            continue
+        try:
+            result = delphi._read_short(reader, start - 1, config.short_encoding, base, 1, False)
+        except ParseError:  # pragma: no cover - ASCII identifiers always decode
+            continue
+        if config.plausible(result.value):
+            out.append(result)
+    return out
+
+
+def _chain_entry(reader: ByteReader, pos: int, width: int, encoding: str, units: str, base: int,
+                 config: ScanConfig) -> Optional[RecognizedString]:
+    try:
+        result = prefixed._read(reader, pos, width, encoding, "little", units, base, 1, config.max_string_bytes,
+                                False, False)
+    except ParseError:
+        return None
+    return result if config.plausible(result.value, 1) else None
+
+
+def _scan_chains(reader: ByteReader, base: int, config: ScanConfig,
+                 cancel: Callable[[], bool]) -> List[RecognizedString]:
+    need = max(config.min_length, 1)
+    out: List[RecognizedString] = []
+    forms = ((1, "utf-8", "bytes", re.compile(rb"[\x20-\x7e]{%d,}" % need)),
+             (2, "utf-16-le", "code_units", re.compile(rb"(?:[\x20-\x7e]\x00){%d,}" % need)))
+    for width, encoding, units, pattern in forms:
+        covered = 0
+        for count, match in enumerate(pattern.finditer(reader.data), 1):
+            if count % _CANCEL_EVERY == 0 and cancel():
+                raise _Cancelled
+            pos = match.start() - width
+            if pos < covered:
+                continue
+            chain: List[RecognizedString] = []
+            while len(chain) < _MAX_CHAIN:
+                entry = _chain_entry(reader, pos, width, encoding, units, base, config)
+                if entry is None:
+                    break
+                chain.append(entry)
+                pos = entry.end - base
+            if len(chain) >= MIN_CHAIN and any(len(entry.value) >= need for entry in chain):
+                out += [_with_details(entry, ("source", "chain")) for entry in chain]
+                covered = pos
+    return out
+
+
+def _scan_std(reader: ByteReader, base: int, config: ScanConfig, memory: Memory,
+              cancel: Callable[[], bool]) -> List[RecognizedString]:
+    p = config.ptrsize
+    layouts = stdstring.expand_compiler(config.std_compiler)
+    options = [stdstring._Options(base, memory, "utf-8", max(config.min_length, 1), config.max_string_bytes, False,
+                                  size, config.byteorder) for size in config.std_char_sizes]
+    out: List[RecognizedString] = []
+    for count, offset in enumerate(range((-base) % p, reader.size - p + 1, p)):
+        if count % _CANCEL_EVERY == 0 and count and cancel():
+            raise _Cancelled
+        found = False
+        for opts in options:
+            for layout in layouts:
+                try:
+                    result = stdstring._read_layout(reader, offset, p, layout, opts)
+                except ParseError:
+                    continue
+                if config.plausible(result.value):
+                    out.append(result)
+                    found = True
+                    break
+            if found:
+                break
+    return out
+
+
+def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None, memory: Optional[Memory] = None,
+         should_cancel: Optional[Callable[[], bool]] = None,
+         pointer_range: Optional[Tuple[int, int]] = None) -> ScanOutcome:
+    """Search ``data`` (mapped at ``base``) for every kind enabled in ``config``.
+
+    Pointers (``UNICODE_STRING.Buffer``, heap ``std::string`` data, RTTI
+    names) are followed through ``memory`` (default: ``data`` itself).
+    ``pointer_range`` (``(start, end)``) is where ``Buffer`` pointers can
+    point: by default the data itself when ``memory`` is not given, anywhere
+    otherwise; values outside it are rejected without a read.
+    ``should_cancel`` is polled regularly; a cancelled scan returns what it
+    found so far.
+    """
+    config = config if config is not None else ScanConfig()
+    if not isinstance(config, ScanConfig):
+        raise TypeError("config must be a ScanConfig")
+    check_base(base)
+    reader = ByteReader(data)
+    source = memory if memory is not None else FlatMemory(reader.data, base)
+    if pointer_range is None:
+        pointer_range = (1, MAX_ADDRESS + 1) if memory is not None else (max(base, 1), base + reader.size)
+    elif not (isinstance(pointer_range, tuple) and len(pointer_range) == 2):
+        raise TypeError("pointer_range must be a (start, end) tuple")
+    cancel = should_cancel if should_cancel is not None else (lambda: False)
+    found: List[RecognizedString] = []
+    cancelled = False
+    try:
+        if config.delphi:
+            found += _scan_delphi(reader, base, config, cancel)
+        if config.delphi_heap:
+            found += _scan_delphi_heap(reader, base, config, cancel)
+        if config.delphi_rtti:
+            found += _scan_rtti(reader, base, config, source, cancel)
+        if config.windows_structs:
+            found += _scan_counted(reader, base, config, source, cancel, pointer_range)
+        if config.bstr:
+            found += _scan_bstr(reader, base, config, cancel)
+        if config.std_strings:
+            found += _scan_std(reader, base, config, source, cancel)
+        if config.short_strings:
+            found += _scan_short(reader, base, config, cancel)
+        if config.prefixed_chains:
+            found += _scan_chains(reader, base, config, cancel)
+    except _Cancelled:
+        cancelled = True
+    results = resolve_overlaps(found)
+    truncated = len(results) > config.max_results
+    return ScanOutcome(tuple(results[:config.max_results]), truncated, cancelled)
+
+
+# --------------------------------------------------------------------------- one address
+
+
+def _cross_width(attempt: Callable[[], RecognizedString], ptrsize: int) -> Callable[[], RecognizedString]:
+    def run() -> RecognizedString:
+        return _with_details(attempt(), ("pointer_size", 8 * ptrsize))
+    return run
+
+
+def _attempts(reader: ByteReader, offset: int, base: int, config: ScanConfig, memory: Memory,
+              min_length: int) -> Iterable[Callable[[], RecognizedString]]:
+    p = config.ptrsize
+    limit = config.max_string_bytes
+    order = config.byteorder
+    ansi = config.ansi_encoding
+    header = delphi.HEADER_SIZE
+    yield lambda: delphi._read_unicode(reader, offset, base, min_length, limit, False, False, order)
+    yield lambda: delphi._read_unicode(reader, offset + header, base, min_length, limit, False, False, order)
+    yield lambda: delphi._read_ansi(reader, offset, p, ansi, base, min_length, limit, False, False, False, order)
+    yield lambda: delphi._read_ansi(reader, offset + header, p, ansi, base, min_length, limit, False, False, True,
+                                    order)
+    if p == 4:
+        yield lambda: delphi._read_ansi(reader, offset + delphi.LEGACY_HEADER_SIZE, p, ansi, base, min_length, limit,
+                                        False, False, False, order)
+    for legacy, size in ((False, delphi.FPC64_HEADER_SIZE), (True, delphi.FPC64_LEGACY_HEADER_SIZE)):
+        for chars in (offset, offset + size):
+            yield lambda chars=chars, legacy=legacy: delphi._read_fpc64(  # type: ignore[misc]
+                reader, chars, ansi, base, min_length, limit, False, False, legacy, order)
+    yield lambda: bstr._read(reader, offset, False, base, min_length, limit, False, True)
+    yield lambda: bstr._read(reader, offset, True, base, min_length, limit, False, True)
+    counted = min(limit, winstructs.MAX_COUNTED_BYTES)
+    strict = not config.relaxed_counted
+    for width in (p, 12 - p):
+        for kind, encoding, aligned in ((winstructs.KIND_UNICODE, "utf-16-le", True),
+                                        (winstructs.KIND_ANSI, ansi, False)):
+            def counted_attempt(kind: str = kind, encoding: str = encoding, aligned: bool = aligned,
+                                width: int = width) -> RecognizedString:
+                return winstructs._read(kind, reader, offset, width, base, memory, encoding, min_length, counted,
+                                        False, strict, aligned)
+            yield counted_attempt if width == p else _cross_width(counted_attempt, width)
+    for char_size in stdstring.CHAR_SIZES:
+        std_opts = stdstring._Options(base, memory, "utf-8", min_length, limit, False, char_size, order)
+        for layout in stdstring.LAYOUTS:
+            yield lambda layout=layout, opts=std_opts: stdstring._read_layout(  # type: ignore[misc]
+                reader, offset, p, layout, opts)
+    yield lambda: delphi._read_short(reader, offset, config.short_encoding, base, min_length, False)
+    orders = ("little", "big") if order == "big" else ("little",)
+    for byteorder in orders:
+        for width in (1, 2, 4, 8):
+            yield lambda width=width, byteorder=byteorder: prefixed._read(  # type: ignore[misc]
+                reader, offset, width, "utf-8", byteorder, "bytes", base, min_length, limit, False, False)
+        for width in (2, 4):
+            wide = "utf-16-be" if byteorder == "big" else "utf-16-le"
+            for units in ("bytes", "code_units"):
+                yield lambda width=width, byteorder=byteorder, wide=wide, units=units: (  # type: ignore[misc]
+                    prefixed._read(reader, offset, width, wide, byteorder, units, base, min_length, limit, False,
+                                   False))
+    yield lambda: prefixed._read(reader, offset, 0, "utf-8", "little", "bytes", base, min_length, limit, False, False)
+    yield lambda: prefixed._read(reader, offset, 0, "utf-16-le", "little", "code_units", base, min_length, limit,
+                                 False, False)
+
+
+def recognize_at(data: BytesLike, offset: int, *, base: int = 0, config: Optional[ScanConfig] = None,
+                 memory: Optional[Memory] = None, min_length: int = 1) -> Tuple[RecognizedString, ...]:
+    """Every interpretation of the bytes at ``offset``, best first.
+
+    Tried: Delphi and 64-bit Free Pascal strings whose characters or header
+    start at ``offset``, BSTRs whose prefix or first character is at
+    ``offset``, ``UNICODE_STRING`` / ``ANSI_STRING`` of the configured and of
+    the other pointer size, ``std::basic_string`` objects (all layouts, 1-,
+    2- and 4-byte characters), a ShortString, UTF-8 strings after an 8-, 16-,
+    32- or 64-bit byte count, UTF-16 strings after a 16- or 32-bit byte or
+    code-unit count (both byte orders on big-endian targets) and strings
+    after a ULEB128 length (.NET ``BinaryWriter``).  Results must have
+    ``min_length`` characters and pass the printable-ratio test; they are
+    ranked by text quality, then by :data:`PRIORITY`.
+    """
+    config = config if config is not None else ScanConfig()
+    if not isinstance(config, ScanConfig):
+        raise TypeError("config must be a ScanConfig")
+    check_offset(offset)
+    check_base(base)
+    check_min_length(min_length)
+    reader = ByteReader(data)
+    source = memory if memory is not None else FlatMemory(reader.data, base)
+    found: List[RecognizedString] = []
+    for attempt in _attempts(reader, offset, base, config, source, min_length):
+        try:
+            result = attempt()
+        except ParseError:
+            continue
+        if result.value and is_plausible_text(result.value, min_length=max(min_length, 1),
+                                              min_printable_ratio=config.min_printable_ratio,
+                                              max_scripts=config.max_scripts, require_alnum=False):
+            found.append(result)
+    unique = {}
+    for result in found:
+        unique.setdefault((result.kind, result.start, result.data_start, result.value), result)
+    ranked = sorted(unique.values(),
+                    key=lambda r: (-score_text(r.value), _RANK.get(r.kind, len(PRIORITY)), r.start, r.value))
+    return tuple(ranked)
+
+
+# --------------------------------------------------------------------------- one pointer
+
+
+def _try_read(memory: Memory, address: int, length: int) -> Optional[bytes]:
+    if address < 0:
+        return None
+    try:
+        return read_exact(memory, address, length)
+    except ParseError:
+        return None
+
+
+def recognize_pointer(memory: Memory, address: int, *, config: Optional[ScanConfig] = None,
+                      short_strings: bool = False) -> Optional[RecognizedString]:
+    """The string a constant pointer refers to, or ``None``.
+
+    For decompiler string recognition: ``address`` may point at the first
+    character of a Delphi AnsiString / UnicodeString literal (with ``fpc``
+    also of a 64-bit Free Pascal one) or of a BSTR, or at a
+    ``UNICODE_STRING`` / ``ANSI_STRING``; with ``short_strings`` also at a
+    Delphi ShortString (which must pass the full plausibility test).  Reads
+    are minimal: the 12 bytes before ``address`` and the structure at
+    ``address`` first, the characters only for a matching header.
+    """
+    config = config if config is not None else ScanConfig()
+    if not isinstance(config, ScanConfig):
+        raise TypeError("config must be a ScanConfig")
+    check_int(address, "address")
+    check_bool(short_strings, "short_strings")
+    if not 0 <= address <= MAX_ADDRESS:
+        return None
+    header = delphi.HEADER_SIZE
+    head = _try_read(memory, address - header, header)
+    if head is None:  # too close to the start of readable memory for a Delphi 2009+ header
+        header = delphi.LEGACY_HEADER_SIZE
+        legacy = _try_read(memory, address - header, header)
+        head = None if legacy is None else b"\x00" * 4 + legacy
+    found = _pointer_delphi(memory, address, head, header, config) if head is not None else None
+    if found is None and config.fpc and config.ptrsize == 8:
+        found = _pointer_fpc(memory, address, config)
+    if found is None:
+        prefix = head[8:12] if head is not None else _try_read(memory, address - 4, 4)
+        found = _pointer_bstr(memory, address, prefix, config) if prefix is not None else None
+    if found is None:
+        found = _pointer_counted(memory, address, config)
+    if found is None and short_strings:
+        found = _pointer_short(memory, address, config)
+    return found
+
+
+def _pointer_delphi(memory: Memory, address: int, head: bytes, header: int,
+                    config: ScanConfig) -> Optional[RecognizedString]:
+    codepage, elem, refcount, length = struct.unpack_from(">HHiI" if config.byteorder == "big" else "<HHiI", head, 0)
+    if refcount != -1 or not 0 < length <= config.max_string_bytes:
+        return None
+    unit = 2 if (elem, codepage) == (2, delphi.UNICODE_CODEPAGE) else 1
+    window = _try_read(memory, address - header, header + unit * (length + 1))
+    if window is None:
+        return None
+    reader = ByteReader(window)
+    start = address - header
+    try:
+        if unit == 2:
+            result = delphi._read_unicode(reader, header, start, 1, config.max_string_bytes, False, True,
+                                          config.byteorder)
+        else:
+            result = delphi._read_ansi(reader, header, config.ptrsize, config.ansi_encoding, start, 1,
+                                       config.max_string_bytes, False, True, False, config.byteorder)
+    except ParseError:
+        return None
+    return result if config.plausible(result.value, 1) else None
+
+
+def _pointer_fpc(memory: Memory, address: int, config: ScanConfig) -> Optional[RecognizedString]:
+    header = delphi.FPC64_HEADER_SIZE
+    head = _try_read(memory, address - header, header)
+    if head is None:
+        header = delphi.FPC64_LEGACY_HEADER_SIZE
+        head = _try_read(memory, address - header, header)
+        if head is None:
+            return None
+    order = config.byteorder
+    if head[-16:-8] != _FPC_LITERAL_REFCOUNT:
+        return None
+    length = int.from_bytes(head[-8:], order, signed=True)
+    if not 0 < length <= config.max_string_bytes:
+        return None
+    unit = 2 if header == delphi.FPC64_HEADER_SIZE and head[:4] == (
+        delphi.UNICODE_CODEPAGE.to_bytes(2, order) + (2).to_bytes(2, order)) else 1
+    window = _try_read(memory, address - header, header + unit * (length + 1))
+    if window is None:
+        return None
+    for legacy in ((False, True) if header == delphi.FPC64_HEADER_SIZE else (True,)):
+        offset = delphi.FPC64_LEGACY_HEADER_SIZE if legacy else header
+        try:
+            result = delphi._read_fpc64(ByteReader(window[header - offset:]), offset, config.ansi_encoding,
+                                        address - offset, 1, config.max_string_bytes, False, True, legacy, order)
+        except ParseError:
+            continue
+        if config.plausible(result.value, 1):
+            return result
+    return None
+
+
+def _pointer_bstr(memory: Memory, address: int, prefix: bytes, config: ScanConfig) -> Optional[RecognizedString]:
+    nbytes = int.from_bytes(prefix, "little")
+    if not 0 < nbytes <= config.max_string_bytes or nbytes % 2:
+        return None
+    window = _try_read(memory, address - 4, 4 + nbytes + 2)
+    if window is None:
+        return None
+    try:
+        result = bstr._read(ByteReader(window), 0, False, address - 4, 1, config.max_string_bytes, False, True)
+    except ParseError:
+        return None
+    return result if config.plausible(result.value, 1) else None
+
+
+def _pointer_counted(memory: Memory, address: int, config: ScanConfig,
+                     encoding: Optional[str] = None) -> Optional[RecognizedString]:
+    block = _try_read(memory, address, winstructs.struct_size(config.ptrsize))
+    if block is None:
+        return None
+    reader = ByteReader(block)
+    counted = min(config.max_string_bytes, winstructs.MAX_COUNTED_BYTES)
+    for kind, codec, aligned in ((winstructs.KIND_UNICODE, "utf-16-le", True),
+                                 (winstructs.KIND_ANSI, encoding or config.ansi_encoding, False)):
+        try:
+            result = winstructs._read(kind, reader, 0, config.ptrsize, address, memory, codec, 1, counted, False,
+                                      not config.relaxed_counted, aligned)
+        except ParseError:
+            continue
+        if config.plausible(result.value, 1):
+            return result
+    return None
+
+
+def _pointer_short(memory: Memory, address: int, config: ScanConfig) -> Optional[RecognizedString]:
+    first = _try_read(memory, address, 1)
+    if first is None or not first[0]:
+        return None
+    window = _try_read(memory, address, 1 + first[0])
+    if window is None:
+        return None
+    try:
+        result = delphi._read_short(ByteReader(window), 0, config.short_encoding, address, 1, False)
+    except ParseError:
+        return None
+    return result if config.plausible(result.value) else None
