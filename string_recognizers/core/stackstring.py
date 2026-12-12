@@ -54,7 +54,7 @@ import re
 import struct
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from .encodings import code_unit_size, normalize_encoding
 from .errors import ParseError
@@ -148,6 +148,8 @@ MAX_WRITE_BYTES = 64
 MAX_STACK_BYTES = 1 << 20
 #: At most this many overwritten block versions are kept per function.
 MAX_SNAPSHOTS = 1024
+#: Overwritten block versions stop being recorded once this many bytes of them were assembled.
+_MAX_SNAPSHOT_BUILD_BYTES = 16 << 20
 DEFAULT_ENCODINGS = ("utf-8", "utf-16-le")
 
 _NUMBER = re.compile(r"0[xX][0-9A-Fa-f]+|[0-9]+")
@@ -680,6 +682,9 @@ _BYTE_CLASSES = bytes(
     else 3 if 0x30 <= b <= 0x39 else 4 if 0x21 <= b <= 0x7E or b in (0x09, 0x0A, 0x0D) else 5 if b == 0 else 6
     for b in range(256))
 _TERMINATED_TEXT = re.compile(rb"[a-zA-Z0-9 .]\x00")
+#: ``bytes.translate`` tables of ``xor_const k`` and ``add k`` for every key ``k``.
+_XOR_TABLES = tuple(bytes(v ^ k for v in range(256)) for k in range(256))
+_ADD_TABLES = tuple(bytes((v + k) & 0xFF for v in range(256)) for k in range(256))
 
 
 def _char_weight(ch: str) -> float:
@@ -771,8 +776,7 @@ def _candidates(data: bytes) -> Iterator[Tuple[Tuple[int, int, int], Tuple[Op, .
     index changes nothing.)
     """
     n = len(data)
-    xor_tables = [bytes(v ^ k for v in range(256)) for k in range(256)]
-    add_tables = [bytes((v + k) & 0xFF for v in range(256)) for k in range(256)]
+    xor_tables, add_tables = _XOR_TABLES, _ADD_TABLES
     ramp = bytes(range(256)) * (n // 256 + 2)
     value = int.from_bytes(data, "little")
     residues = min(256, n)
@@ -974,13 +978,59 @@ def assemble_stack_writes(writes: Iterable[StackWrite], *,
     return assemble_stack_history(writes, max_bytes=max_bytes)[0]
 
 
-def _run_around(cells: Dict[int, Tuple[int, int]], offset: int) -> List[int]:
-    lo = hi = offset
-    while lo - 1 in cells:
-        lo -= 1
-    while hi + 1 in cells:
-        hi += 1
-    return list(range(lo, hi + 1))
+class _Blocks:
+    """Contiguous runs of written stack cells as a union-find forest.
+
+    Each root keeps its block's bounds and the cells of the block that the
+    overwrite in progress replaced (its dirty cells).  Blocks only grow and
+    merge, so every query and update is close to constant time.
+    """
+
+    __slots__ = ("parent", "size", "bounds", "dirty")
+
+    def __init__(self) -> None:
+        self.parent: Dict[int, int] = {}
+        self.size: Dict[int, int] = {}
+        self.bounds: Dict[int, Tuple[int, int]] = {}
+        self.dirty: Dict[int, Set[int]] = {}
+
+    def find(self, cell: int) -> int:
+        root = cell
+        while self.parent[root] != root:
+            root = self.parent[root]
+        while self.parent[cell] != root:  # path compression
+            self.parent[cell], cell = root, self.parent[cell]
+        return root
+
+    def add(self, cell: int) -> None:
+        """A cell written for the first time: its own block, joined to the blocks next to it."""
+        self.parent[cell] = cell
+        self.size[cell] = 1
+        self.bounds[cell] = (cell, cell)
+        for neighbour in (cell - 1, cell + 1):
+            if neighbour in self.parent:
+                self._union(cell, neighbour)
+
+    def _union(self, a: int, b: int) -> None:
+        big, small = self.find(a), self.find(b)
+        if big == small:  # pragma: no cover - a new cell joins two different blocks
+            return
+        if self.size[big] < self.size[small]:
+            big, small = small, big
+        self.parent[small] = big
+        self.size[big] += self.size.pop(small)
+        (lo, hi), (other_lo, other_hi) = self.bounds[big], self.bounds.pop(small)
+        self.bounds[big] = (min(lo, other_lo), max(hi, other_hi))
+        moved = self.dirty.pop(small, None)
+        if moved:
+            kept = self.dirty.get(big)
+            if kept is None or len(kept) < len(moved):
+                moved, kept = kept or set(), moved
+                self.dirty[big] = kept
+            kept.update(moved)
+
+    def mark_dirty(self, cell: int) -> None:
+        self.dirty.setdefault(self.find(cell), set()).add(cell)
 
 
 def assemble_stack_history(writes: Iterable[StackWrite], *, max_bytes: int = MAX_STACK_BYTES,
@@ -995,14 +1045,16 @@ def assemble_stack_history(writes: Iterable[StackWrite], *, max_bytes: int = MAX
     overwrite (a third string over the second).  The writes that complete an
     overwrite in several stores therefore record no half-replaced versions.
     Writing a NUL terminator or zeroing a buffer records nothing.  At most
-    :data:`MAX_SNAPSHOTS` distinct versions are kept.
+    :data:`MAX_SNAPSHOTS` distinct versions are kept, and recording stops
+    once :data:`_MAX_SNAPSHOT_BUILD_BYTES` bytes of versions were assembled.
     """
     _check_max_bytes(max_bytes)
     items = _materialize(writes)
     cells: Dict[int, Tuple[int, int]] = {}
-    dirty: set = set()  # cells replaced by the overwrite in progress of their block
+    blocks = _Blocks()  # with the cells replaced by the overwrite in progress of each block
     snapshots: List[StackBlob] = []
     seen = set()
+    built = 0
     for index, write in enumerate(items):
         replaced = []
         for k, value in enumerate(write.data):
@@ -1010,23 +1062,31 @@ def assemble_stack_history(writes: Iterable[StackWrite], *, max_bytes: int = MAX
             if old is not None and old[0] and value and old[0] != value:
                 replaced.append(write.offset + k)
         if replaced:
-            run = _run_around(cells, replaced[0])
-            if replaced[0] in dirty or not dirty.intersection(run):
-                dirty.difference_update(run)
-                if len(snapshots) < MAX_SNAPSHOTS:
-                    blob = _blob(run, cells)
+            root = blocks.find(replaced[0])
+            dirty = blocks.dirty.get(root)
+            if not dirty or replaced[0] in dirty:
+                if dirty:
+                    dirty.clear()
+                if len(snapshots) < MAX_SNAPSHOTS and built < _MAX_SNAPSHOT_BUILD_BYTES:
+                    lo, hi = blocks.bounds[root]
+                    built += hi - lo + 1
+                    blob = _blob(range(lo, hi + 1), cells)
                     if (blob.offset, blob.data) not in seen:
                         seen.add((blob.offset, blob.data))
                         snapshots.append(blob)
-            dirty.update(replaced)
+            for cell in replaced:
+                blocks.mark_dirty(cell)
         for k, value in enumerate(write.data):
-            cells[write.offset + k] = (value, index)
+            cell = write.offset + k
+            if cell not in cells:
+                blocks.add(cell)
+            cells[cell] = (value, index)
         if len(cells) > max_bytes:
             raise ParseError(f"stack writes cover more than {max_bytes} bytes")
     return _blobs(cells), tuple(snapshots)
 
 
-def _blob(run: List[int], cells: Dict[int, Tuple[int, int]]) -> StackBlob:
+def _blob(run: Sequence[int], cells: Dict[int, Tuple[int, int]]) -> StackBlob:
     return StackBlob(run[0], bytes(cells[o][0] for o in run), tuple(cells[o][1] for o in run))
 
 
@@ -1055,49 +1115,63 @@ def _unique(found: List[StackString]) -> Tuple[StackString, ...]:
     return tuple(out)
 
 
+def _blocks_until_cancelled(final: Tuple[StackBlob, ...], overwritten: Tuple[StackBlob, ...],
+                            should_cancel: Optional[Callable[[], bool]]) -> Iterator[Tuple[StackBlob, bool]]:
+    """``(block, overwritten)`` for every final, then every overwritten block; stops when ``should_cancel()``."""
+    for blobs, flag in ((final, False), (overwritten, True)):
+        for blob in blobs:
+            if should_cancel is not None and should_cancel():
+                return
+            yield blob, flag
+
+
 def recover_stack_strings(writes: Iterable[StackWrite], *, opcodes: Optional[Sequence[Tuple[str, Operand]]] = None,
                           min_length: int = 4, min_printable_ratio: float = DEFAULT_MIN_PRINTABLE_RATIO,
-                          encodings: Sequence[str] = DEFAULT_ENCODINGS) -> Tuple[StackString, ...]:
+                          encodings: Sequence[str] = DEFAULT_ENCODINGS,
+                          should_cancel: Optional[Callable[[], bool]] = None) -> Tuple[StackString, ...]:
     """Strings in the stack blocks built by ``writes``, optionally after decode ``opcodes``.
 
     Overwritten versions of a block (see :func:`assemble_stack_history`)
     are searched too; their strings are marked ``overwritten`` unless the
     final block holds the same string.  Index-dependent operations count
     from the first byte of each contiguous block (see the ``skip`` and
-    ``per_string`` directives).  Raises :class:`ParseError` for malformed
-    ``opcodes`` and for writes above the caps.
+    ``per_string`` directives).  ``should_cancel`` is polled before each
+    block; once it returns true, the strings of the blocks done so far are
+    returned.  Raises :class:`ParseError` for malformed ``opcodes`` and for
+    writes above the caps.
     """
     items = _materialize(writes)
     ops = compile_opcodes(opcodes) if opcodes is not None else ()
     final, overwritten = assemble_stack_history(items)
     found: List[StackString] = []
-    for blobs, flag in ((final, False), (overwritten, True)):
-        for blob in blobs:
-            found += _blob_strings(blob, _run(ops, blob.data), items, bool(ops), flag, min_length,
-                                   min_printable_ratio, encodings)
+    for blob, flag in _blocks_until_cancelled(final, overwritten, should_cancel):
+        found += _blob_strings(blob, _run(ops, blob.data), items, bool(ops), flag, min_length,
+                               min_printable_ratio, encodings)
     return _unique(found)
 
 
 def recover_stack_strings_auto(writes: Iterable[StackWrite], *, min_length: int = 4,
                                min_printable_ratio: float = DEFAULT_MIN_PRINTABLE_RATIO,
                                encodings: Sequence[str] = DEFAULT_ENCODINGS,
+                               should_cancel: Optional[Callable[[], bool]] = None,
                                ) -> Tuple[Tuple[StackString, ...], Tuple[BlockDecoding, ...]]:
     """Like :func:`recover_stack_strings`, with each block decoded by its own :func:`guess_decoding`.
 
     Blocks without a convincing decoding contribute their undecoded
-    strings.  Returns the strings and the decoding chosen for each block.
+    strings.  Returns the strings and the decoding chosen for each block
+    (of the blocks done so far when ``should_cancel``, polled before each
+    block, returns true).
     """
     items = _materialize(writes)
     final, overwritten = assemble_stack_history(items)
     found: List[StackString] = []
     chosen: List[BlockDecoding] = []
-    for blobs, flag in ((final, False), (overwritten, True)):
-        for blob in blobs:
-            guess = guess_decoding(blob.data, min_length=min_length, min_printable_ratio=min_printable_ratio,
-                                   encodings=encodings)
-            data = blob.data if guess is None else _run(guess.ops, blob.data)
-            if guess is not None and not flag:
-                chosen.append(BlockDecoding(blob.offset, len(blob.data), guess))
-            found += _blob_strings(blob, data, items, guess is not None, flag, min_length, min_printable_ratio,
-                                   encodings)
+    for blob, flag in _blocks_until_cancelled(final, overwritten, should_cancel):
+        guess = guess_decoding(blob.data, min_length=min_length, min_printable_ratio=min_printable_ratio,
+                               encodings=encodings)
+        data = blob.data if guess is None else _run(guess.ops, blob.data)
+        if guess is not None and not flag:
+            chosen.append(BlockDecoding(blob.offset, len(blob.data), guess))
+        found += _blob_strings(blob, data, items, guess is not None, flag, min_length, min_printable_ratio,
+                               encodings)
     return _unique(found), tuple(chosen)

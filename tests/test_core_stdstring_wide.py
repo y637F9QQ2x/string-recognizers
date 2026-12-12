@@ -1,8 +1,9 @@
 """std::wstring / u16string / u32string, big-endian targets and the libc++ alternate layout.
 
-Objects are assembled by hand from the library sources (MS STL <xstring> _BUF_SIZE = 16 / sizeof(CharT);
-libstdc++ _S_local_capacity = 15 / sizeof(CharT); libc++ __min_cap = (sizeof(__long) - 1) / sizeof(CharT), the
-short data at offset sizeof(CharT), and the _LIBCPP_ABI_ALTERNATE_STRING_LAYOUT field order) and round-tripped.
+The objects are synthetic: assembled by hand, field by field, from the memory layouts described in
+``string_recognizers/core/stdstring.py`` (C = character size, P = pointer size: the Microsoft STL keeps up to
+16 / C characters in the object, libstdc++ a local capacity of 15 / C, libc++ (3P - 1) / C characters stored from
+byte C, and the field order of libc++'s alternate layout) and round-tripped.  No library code is used.
 """
 
 import random

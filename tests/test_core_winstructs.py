@@ -21,7 +21,7 @@ def _device_image():
     return image
 
 
-def test_rtlinitunicodestring_vector_x64():
+def test_unicode_string_vector_x64():
     image = _device_image()
     assert parse_unicode_string(image.bytes(), 0, base=BASE) == UNICODE_STRING_DEVICE_TEXT
     result = read_unicode_string(image.bytes(), 0, base=BASE)
@@ -31,7 +31,7 @@ def test_rtlinitunicodestring_vector_x64():
     assert result.details == (("length", 46), ("maximum_length", 48), ("buffer", BASE + 0x40))
 
 
-def test_rtlinitansistring_vector_x64():
+def test_ansi_string_vector_x64():
     image = Image(BASE, 0x80)
     image.put(BASE + 8, ANSI_STRING_FIELDS + (BASE + 0x30).to_bytes(8, "little"))
     image.put(BASE + 0x30, ANSI_STRING_TEXT.encode() + b"\x00")

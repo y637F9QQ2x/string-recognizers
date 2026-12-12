@@ -6,8 +6,9 @@ import struct
 
 import pytest
 
-from _fixtures import Image
+from _fixtures import BSTR_HELLO, DELPHI_ANSI_SET_X64, DELPHI_UNICODE_TRUE_X64, SHORT_TCOMPONENT, Image
 from string_recognizers.core import prefixed
+from string_recognizers.core import scanner as scanner_module
 from string_recognizers.core.bstr import build_bstr
 from string_recognizers.core.delphi import build_ansi_string, build_fpc_string, build_short_string, build_unicode_string
 from string_recognizers.core.models import RecognizedString
@@ -121,6 +122,42 @@ def test_free_pascal_vmt():
     found = scan(image.bytes(), base=BASE, config=config).results
     assert [(r.value, r.detail("origin")) for r in found] == [("TFpcObject", vmt)]
     assert values(scan(image.bytes(), base=BASE, config=ScanConfig(delphi_rtti=True, **ONLY))) == []
+
+
+def test_rtti_tables_shared_by_many_vmts_are_walked_once(monkeypatch):
+    image = Image(BASE, 0x10000)
+    methods = BASE + 0x4000
+    names = [f"Method{i:04d}" for i in range(1024)]
+    image.put(methods, struct.pack("<H", len(names)) + b"".join(
+        struct.pack("<HI", 2 + 4 + 1 + len(name), BASE + 0x100) + build_short_string(name) for name in names))
+    vmts = [BASE + 0x1000 + 0x40 * k for k in range(64)]
+    for k, vmt in enumerate(vmts):
+        _vmt32(image, vmt, BASE + 0x3000 + 0x10 * k, f"TShared{k:02d}", methods=methods)
+    walked = []
+    real = scanner_module._rtti_table_names
+
+    def counting(memory, table, *rest):
+        walked.append(table)
+        return real(memory, table, *rest)
+
+    monkeypatch.setattr(scanner_module, "_rtti_table_names", counting)
+    polls = []
+
+    def cancel():
+        polls.append(1)
+        return False
+
+    config = ScanConfig(ptrsize=4, delphi_rtti=True, **ONLY)
+    outcome = scan(image.bytes(), base=BASE, config=config, should_cancel=cancel)
+    assert walked == [methods]  # the shared method table is walked for the first VMT only
+    found = outcome.results
+    assert [(r.value, result_origin(r)) for r in found if r.detail("role") == "class name"] == [
+        (f"TShared{k:02d}", vmt - 88) for k, vmt in enumerate(vmts)]
+    # The names keep the origin of the lowest VMT, the copy overlap resolution kept before.
+    assert [(r.value, result_origin(r)) for r in found if r.detail("role") == "method"] == [
+        (name, vmts[0] - 88) for name in names]
+    assert len(polls) >= len(vmts) // 64  # polled per 64 VMTs, not only every 262144 slots
+    assert scan(image.bytes(), base=BASE, config=config, should_cancel=lambda: True).cancelled
 
 
 def test_rtti_tables_with_broken_entries():
@@ -364,6 +401,80 @@ def test_pointer_range_limits_buffer_pointers():
     assert scan(header, base=0x1000, memory=memory, pointer_range=(0x1000, 0x2000)).results == ()
     with pytest.raises(TypeError):
         scan(header, pointer_range=[0, 1])  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- windowed regular expressions
+
+WINDOW_CONFIGS = [
+    ScanConfig(fpc=True, delphi_heap=True, min_length=1),
+    ScanConfig(ptrsize=4, delphi_rtti=True, delphi=False, windows_structs=False, min_length=1),
+    ScanConfig(delphi_rtti=True, fpc=True, delphi=False, windows_structs=False),
+    ScanConfig(prefixed_chains=True, bstr=True, delphi=False, windows_structs=False, min_length=1),
+    ScanConfig(std_strings=True, std_char_sizes=(1, 2, 4), std_compiler="libc++-alt", byteorder="big"),
+    ScanConfig(bstr=True, short_strings=True, prefixed_chains=True, delphi_heap=True),
+    ScanConfig(bstr=True, short_strings=True, prefixed_chains=True, delphi_heap=True, min_length=1,
+               max_string_bytes=0x20000),
+]
+
+
+def _window_buffers():
+    rng = random.Random(2024)
+    pieces = [build_bstr("Hello wide world"), build_bstr("Привет, мир"), "plain UTF-16 text run".encode("utf-16-le"),
+              b"\x00\x05Hello\x05World\x03abc", b"\x01\x0fSystem.SysUtils", b"\x02\x15TList<System.Integer>",
+              build_unicode_string("heap unicode", refcount=2)[0], build_ansi_string("heap ansi", refcount=0)[0],
+              build_fpc_string("fpc text")[0], b"\xff" * 9, bytes(7), b"Identifier_" * 3, b"A" * 70,
+              b"\x04\x00\x00\x00ab\x00\x00", BSTR_HELLO, SHORT_TCOMPONENT]
+    buffers = []
+    for _ in range(30):
+        buffers.append(b"".join(rng.choice(pieces) if rng.random() < 0.7 else bytes([rng.randrange(256)])
+                                for _ in range(rng.randint(1, 60))))
+    fixture = Image(0x1000, 0x400)
+    fixture.put(0x1010, DELPHI_UNICODE_TRUE_X64).put(0x1040, DELPHI_ANSI_SET_X64).put(0x1102, BSTR_HELLO)
+    fixture.put(0x1200, b"\x00" + SHORT_TCOMPONENT + b"\x00").put(0x1300, build_bstr("x" * 100))
+    return buffers + [fixture.bytes()]
+
+
+@pytest.mark.parametrize("window", [7, 64])
+def test_windowed_regex_scans_find_what_one_call_finds(monkeypatch, window):
+    buffers = _window_buffers()
+    assert max(len(data) for data in buffers) > 10 * window
+    expected = [[scan(data, base=0x1000, config=config) for config in WINDOW_CONFIGS] for data in buffers]
+    monkeypatch.setattr(scanner_module, "_REGEX_WINDOW", window)
+    for data, outcomes in zip(buffers, expected):
+        for config, outcome in zip(WINDOW_CONFIGS, outcomes):
+            assert scan(data, base=0x1000, config=config) == outcome, (window, config)
+
+
+class _SpanSpy:
+    """A compiled pattern that records how many bytes each of its calls may examine."""
+
+    def __init__(self, real, spans):
+        self.real = real
+        self.spans = spans
+
+    def finditer(self, data, pos=0, endpos=None):
+        end = len(data) if endpos is None else min(endpos, len(data))
+        self.spans.append(end - pos)
+        return self.real.finditer(data, pos, end)
+
+    def match(self, data, pos=0, endpos=None):
+        end = len(data) if endpos is None else min(endpos, len(data))
+        self.spans.append(end - pos)
+        return self.real.match(data, pos, end)
+
+
+def test_every_regex_call_stays_within_a_window(monkeypatch):
+    spans = []
+    windowed, runs = scanner_module._windowed, scanner_module._runs
+    monkeypatch.setattr(scanner_module, "_windowed",
+                        lambda pattern, data, longest: windowed(_SpanSpy(pattern, spans), data, longest))
+    monkeypatch.setattr(scanner_module, "_runs", lambda found, run, data, width, units: runs(
+        _SpanSpy(found, spans), _SpanSpy(run, spans), data, width, units))
+    monkeypatch.setattr(scanner_module, "_REGEX_WINDOW", 64)
+    data = b"".join(_window_buffers())
+    assert len(data) > 100 * 64
+    scan(data, base=0x1000, config=ScanConfig(bstr=True, short_strings=True, prefixed_chains=True, delphi_heap=True))
+    assert len(spans) > 100 and max(spans) <= 64 + 5  # the window plus the BSTR anchor's 6-byte view, minus one
 
 
 def test_decode_detection_ignores_zero_padding():

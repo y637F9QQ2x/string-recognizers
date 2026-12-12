@@ -20,26 +20,43 @@ decompiler.
 Everything runs locally. The plugin makes no network connections and collects
 no telemetry.
 
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`, search
+for `String Recognizers`) once it is listed there, or clone (or unpack) this
+repository into the Binary Ninja user plugin folder (`Plugins > Open Plugin
+Folder...`) and restart Binary Ninja:
+
+```
+git clone https://github.com/y637F9QQ2x/string-recognizers
+```
+
+It needs Binary Ninja build 10601 or later with Python 3. There are no Python
+dependencies outside the standard library.
+
 ## Commands
 
 All commands are under **Plugins > String Recognizers**. Every address in a
-report is a link: click it to go there.
+report is a link: click it to go there. Every command except `Recognize String
+at Address` and `Show Last Scan Report` does its work in a background task
+that shows its progress and can be cancelled; the dialogs (operations, file
+name, what to remove) come first.
 
-| Command | Context | What it does |
-| --- | --- | --- |
-| `Scan View` | view | Scans the readable segments in a cancellable background task for the layouts enabled in the settings (by default Delphi literals and RTTI names, `UNICODE_STRING` / `ANSI_STRING` and PE string tables), adds comments, data variables and structure types, stores the result in the database and shows a report. The report says what was changed in the database. Only one scan per view runs at a time. |
-| `Scan View (Report Only)` | view | The same scan without changing comments, types or tags: a preview. The result is stored so that `Annotate Last Scan Results` can apply it later. |
-| `Annotate Last Scan Results` | view | Applies the stored results of the last scan with the current annotation settings. |
-| `Recognize String at Address` | address | Tries every supported layout at the address (see below) and annotates the best match; when the bytes there are a pointer into the view, the string it points at is offered too. When the address is an instruction, it looks behind the constants and pointers the instruction references instead (for example `mov rcx, 0x4a1b2c`). When several layouts match and the UI is available, it asks which one to annotate. The report lists every interpretation with its structure fields and says what was annotated. |
-| `Recover Stack Strings` | function | Rebuilds the bytes the function writes into its stack frame with constant stores, splits them at NUL boundaries and comments every plausible string at the first instruction that writes it. |
-| `Decode Stack Strings...` | function | Like `Recover Stack Strings`, but first decodes each stack block with operations you enter (see [Decode operations](#decode-operations)). The dialog remembers the operations you used last in this database. |
-| `Decode Stack Strings (Auto-Detect)` | function | Like `Recover Stack Strings`, but decodes each stack block with the single-key operation that turns it into text (see [Automatic decoding](#automatic-decoding)); the report lists the operation found for each block. |
-| `Recover Stack Strings (All Functions)` | view | Runs `Recover Stack Strings` over every function in a cancellable background task and shows one report sorted by function. Functions whose analysis was skipped or that have no MLIL are listed as skipped. |
-| `Decode Selection...` | selection | Decodes the selected bytes (at most 1 MiB) with operations you enter, lists the plausible UTF-8 / UTF-16LE strings and comments each one at its own address. |
-| `Decode Selection (Auto-Detect)` | selection | Finds the single-key operation that turns the selection into text, decodes it and comments the strings; the report also names the runners-up. |
-| `Show Last Scan Report` | view | Shows the result of the last scan stored in the database. |
-| `Export Last Scan...` | view | Saves every result of the last scan as CSV or JSON (by file extension; `.csv` when none is given): address, kind, structure start and end, character data location and length, encoding, text and the structure fields. Reports show at most 5000 rows; the export has all of them. In a later session it exports the copy stored in the database, which may lack results (see [Annotations](#annotations)); the message says so. |
-| `Clear Annotations...` | view | Removes what the plugin added (see [Annotations](#annotations)); it asks whether to remove the data variables and structure types too. |
+| Command | Menu path | Context | What it does |
+| --- | --- | --- | --- |
+| `Scan View` | Plugins > String Recognizers > Scan View | view | Scans the readable segments for the layouts enabled in the settings (by default Delphi literals and RTTI names, `UNICODE_STRING` / `ANSI_STRING` and PE string tables), adds comments, data variables and structure types, stores the result in the database and shows a report. The report says what was changed in the database. Only one scan per view runs at a time. |
+| `Scan View (Report Only)` | Plugins > String Recognizers > Scan View (Report Only) | view | The same scan without changing comments, types or tags: a preview. The result is stored so that `Annotate Last Scan Results` can apply it later. |
+| `Annotate Last Scan Results` | Plugins > String Recognizers > Annotate Last Scan Results | view | Applies the stored results of the last scan with the current annotation settings. When cancelled, what it annotated so far is recorded, so `Clear Annotations...` still removes it. |
+| `Recognize String at Address` | Plugins > String Recognizers > Recognize String at Address | address | Tries every supported layout at the address (see below) and annotates the best match; when the bytes there are a pointer into the view, the string it points at is offered too. When the address is an instruction, it looks behind the constants and pointers the instruction references instead (for example `mov rcx, 0x4a1b2c`). When several layouts match and the UI is available, it asks which one to annotate. The report lists every interpretation with its structure fields and says what was annotated. |
+| `Recover Stack Strings` | Plugins > String Recognizers > Recover Stack Strings | function | Rebuilds the bytes the function writes into its stack frame with constant stores, splits them at NUL boundaries and comments every plausible string at the first instruction that writes it. |
+| `Decode Stack Strings...` | Plugins > String Recognizers > Decode Stack Strings... | function | Like `Recover Stack Strings`, but first decodes each stack block with operations you enter (see [Decode operations](#decode-operations)). The dialog remembers the operations you used last in this database. |
+| `Decode Stack Strings (Auto-Detect)` | Plugins > String Recognizers > Decode Stack Strings (Auto-Detect) | function | Like `Recover Stack Strings`, but decodes each stack block with the single-key operation that turns it into text (see [Automatic decoding](#automatic-decoding)); the report lists the operation found for each block. |
+| `Recover Stack Strings (All Functions)` | Plugins > String Recognizers > Recover Stack Strings (All Functions) | view | Runs `Recover Stack Strings` over every function and shows one report sorted by function. Functions whose analysis was skipped or that have no MLIL are listed as skipped. |
+| `Decode Selection...` | Plugins > String Recognizers > Decode Selection... | selection | Decodes the selected bytes (at most 1 MiB) with operations you enter, lists the plausible UTF-8 / UTF-16LE strings and comments each one at its own address. |
+| `Decode Selection (Auto-Detect)` | Plugins > String Recognizers > Decode Selection (Auto-Detect) | selection | Finds the single-key operation that turns the selection into text, decodes it and comments the strings; the report also names the runners-up. |
+| `Show Last Scan Report` | Plugins > String Recognizers > Show Last Scan Report | view | Shows the result of the last scan stored in the database. |
+| `Export Last Scan...` | Plugins > String Recognizers > Export Last Scan... | view | Saves every result of the last scan as CSV or JSON (by file extension; `.csv` when none is given): address, kind, structure start and end, character data location and length, encoding, text and the structure fields. Reports show at most 5000 rows; the export has all of them. In a later session, or for a view that is not among the four most recently used ones (only their full results are kept in memory), it exports the copy stored in the database, which may lack results (see [Annotations](#annotations)); the message says so. The text comes from the analyzed binary: in the CSV file a text that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so that spreadsheet programs show it instead of evaluating it as a formula (the JSON file keeps the text as it is). A cancelled export leaves a partial file and says so. |
+| `Clear Annotations...` | Plugins > String Recognizers > Clear Annotations... | view | Removes what the plugin added (see [Annotations](#annotations)); it asks whether to remove the data variables and structure types too. When cancelled, what it has not removed yet stays recorded for the next run. |
 
 ## Recognized layouts
 
@@ -87,16 +104,20 @@ not Latin (random UTF-16 data mostly mixes CJK and Hangul). Scanned `BSTR` and
 `UNICODE_STRING` text is also rejected when it is single-byte data read two
 bytes at a time: CJK Extension A characters (which real text practically never
 uses), characters made of two printable ASCII bytes, or every second character
-the same Latin-1 character (an array of pointers). On two Delphi-built
-uninstallers these checks cut the scan's `UNICODE_STRING` / `ANSI_STRING` /
-`BSTR` results from about 400 (nearly all noise) to a handful. When results
+the same Latin-1 character (an array of pointers). In a manual check on two
+Delphi-built uninstallers (not included in this repository) these checks cut
+the scan's `UNICODE_STRING` / `ANSI_STRING` / `BSTR` results from about 400
+(nearly all noise) to a handful. When results
 overlap, the kind earlier in this order wins: Delphi `UnicodeString`, Delphi
 `AnsiString`, `UNICODE_STRING`, `ANSI_STRING`, `BSTR`, `std::string`,
 `std::wstring`, `ShortString`, length-prefixed strings.
 
 The view is scanned in 4 MiB windows that overlap by `maxStringKiB`, so strings
 crossing a window boundary are found once. A scan stops after `maxScanMiB` and
-keeps at most 100000 strings; the report says when either limit was reached.
+keeps at most 100000 strings; it also stops early when the strings it found
+hold more than 64 Mi characters of text or number more than 200000 (for
+example many structures that all point at one long buffer). The report says
+when a limit was reached.
 
 `Recognize String at Address` also accepts heap strings (Delphi `refCnt` >= 0),
 strings with a single character, and a cursor placed on a Delphi or Free Pascal
@@ -275,40 +296,47 @@ it lacks. When `Annotate Last Scan Results` works on a stored copy that lacks
 results, it keeps the comment lines of the previous scan (it cannot tell stale
 ones from the results it lacks); the next `Scan View` cleans them up.
 
+A database whose `string_recognizers.state` was written by a newer version of
+String Recognizers (a newer format version) is never overwritten: `Scan View`
+still shows its report but neither annotates nor stores the result,
+`Annotate Last Scan Results` and `Clear Annotations...` refuse to run, and
+the other commands add their comments without recording them. Each of them
+says that the plugin needs an update.
+
 ## Settings
 
 Under **Settings > String Recognizers**:
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `string_recognizers.scanDelphi` | `true` | Scan for Delphi `AnsiString` / `UnicodeString` literals. |
-| `string_recognizers.scanDelphiRtti` | `true` | Follow Delphi VMTs to their RTTI names. |
-| `string_recognizers.scanDelphiHeap` | `false` | Also scan for Delphi heap strings (memory dumps). |
-| `string_recognizers.freePascal` | `auto` | Free Pascal layouts: `auto` (RTL symbols or version string), `on`, `off`. |
-| `string_recognizers.scanWindowsStructs` | `true` | Scan for `UNICODE_STRING` / `ANSI_STRING`. |
-| `string_recognizers.relaxedCountedStrings` | `false` | Memory-dump mode for `UNICODE_STRING` / `ANSI_STRING` scans: accept nonzero 64-bit padding and buffers without a NUL after the text. |
-| `string_recognizers.scanBstr` | `false` | Scan for `BSTR`s. |
-| `string_recognizers.scanShortStrings` | `false` | Scan for Delphi `ShortString` names. |
-| `string_recognizers.scanPrefixedChains` | `false` | Scan for chains of length-prefixed strings. |
-| `string_recognizers.scanStringTables` | `true` | Read the `RT_STRING` resources of PE views. |
-| `string_recognizers.scanStdStrings` | `false` | Scan for `std::string` objects. |
-| `string_recognizers.stdStringCompiler` | `auto` | `std::string` layout for scans: `auto` (Windows / PE: `msvc`, Linux / ELF: `libstdc++`, macOS, iOS, FreeBSD, Android / Mach-O: `libc++`), `msvc`, `msvc-debug`, `libstdc++` (C++11 ABI, then copy-on-write), `libc++`, `libc++-alt`. |
-| `string_recognizers.stdStringCharType` | `char+wchar_t` | Character types for scans: `char+wchar_t` (`wchar_t` is 2 bytes on Windows / PE, 4 elsewhere), `char`, `wchar_t`, `all` (1, 2 and 4 bytes). |
-| `string_recognizers.ansiCodePage` | `auto` | ANSI code page (see [Code pages](#code-pages)). |
-| `string_recognizers.oemCodePage` | `auto` | OEM code page for `OEM_STRING`. |
-| `string_recognizers.includeCode` | `true` | Also scan executable segments. |
-| `string_recognizers.minLength` | `4` | Minimum characters for scans, stack strings, decoded selections and decompiler ShortStrings. |
-| `string_recognizers.minPrintableRatio` | `0.9` | Minimum share of printable characters (every command and the decompiler). |
-| `string_recognizers.maxStringKiB` | `64` | Longest string recognized (1-16384 KiB); larger values make scans slower. |
-| `string_recognizers.maxScanMiB` | `256` | A scan stops after this many MiB. |
-| `string_recognizers.addComments` | `true` | Write comments. |
-| `string_recognizers.defineDataVariables` | `true` | Define character arrays and length-prefix integers. |
-| `string_recognizers.defineStructures` | `true` | Also type the string structures. |
-| `string_recognizers.addTags` | `false` | Tag each recognized string. |
-| `string_recognizers.showReport` | `true` | Show a Markdown report after each command. |
-| `string_recognizers.hlilRecognizer` | `true` | Render recognized strings in the decompiler. |
-| `string_recognizers.hlilIntegerConstants` | `true` | Also render pointer-sized integer constants that point at a string. |
-| `string_recognizers.hlilShortStrings` | `false` | Also render `ShortString`s in the decompiler. |
+| Key | Title | Default | Meaning |
+| --- | --- | --- | --- |
+| `string_recognizers.scanDelphi` | Scan for Delphi strings | `true` | Scan for Delphi `AnsiString` / `UnicodeString` literals. |
+| `string_recognizers.scanDelphiRtti` | Scan Delphi RTTI names | `true` | Follow Delphi VMTs to their RTTI names. |
+| `string_recognizers.scanDelphiHeap` | Scan for Delphi heap strings | `false` | Also scan for Delphi heap strings (memory dumps). |
+| `string_recognizers.freePascal` | Free Pascal string layouts | `auto` | Free Pascal layouts: `auto` (RTL symbols or version string), `on`, `off`. |
+| `string_recognizers.scanWindowsStructs` | Scan for UNICODE_STRING / ANSI_STRING | `true` | Scan for `UNICODE_STRING` / `ANSI_STRING`. |
+| `string_recognizers.relaxedCountedStrings` | Memory-dump mode for UNICODE_STRING scans | `false` | Memory-dump mode for `UNICODE_STRING` / `ANSI_STRING` scans: accept nonzero 64-bit padding and buffers without a NUL after the text. |
+| `string_recognizers.scanBstr` | Scan for BSTRs | `false` | Scan for `BSTR`s. |
+| `string_recognizers.scanShortStrings` | Scan for Delphi ShortStrings | `false` | Scan for Delphi `ShortString` names. |
+| `string_recognizers.scanPrefixedChains` | Scan for chains of length-prefixed strings | `false` | Scan for chains of length-prefixed strings. |
+| `string_recognizers.scanStringTables` | Read PE string tables | `true` | Read the `RT_STRING` resources of PE views. |
+| `string_recognizers.scanStdStrings` | Scan for std::string objects | `false` | Scan for `std::string` objects. |
+| `string_recognizers.stdStringCompiler` | std::string layout | `auto` | `std::string` layout for scans: `auto` (Windows / PE: `msvc`, Linux / ELF: `libstdc++`, macOS, iOS, FreeBSD, Android / Mach-O: `libc++`), `msvc`, `msvc-debug`, `libstdc++` (C++11 ABI, then copy-on-write), `libc++`, `libc++-alt`. |
+| `string_recognizers.stdStringCharType` | std::string character types | `char+wchar_t` | Character types for scans: `char+wchar_t` (`wchar_t` is 2 bytes on Windows / PE, 4 elsewhere), `char`, `wchar_t`, `all` (1, 2 and 4 bytes). |
+| `string_recognizers.ansiCodePage` | ANSI code page | `auto` | ANSI code page (see [Code pages](#code-pages)). |
+| `string_recognizers.oemCodePage` | OEM code page | `auto` | OEM code page for `OEM_STRING`. |
+| `string_recognizers.includeCode` | Scan executable segments | `true` | Also scan executable segments. |
+| `string_recognizers.minLength` | Minimum length | `4` | Minimum characters for scans, stack strings, decoded selections and decompiler ShortStrings. |
+| `string_recognizers.minPrintableRatio` | Minimum printable ratio | `0.9` | Minimum share of printable characters (every command and the decompiler). |
+| `string_recognizers.maxStringKiB` | Longest string (KiB) | `64` | Longest string recognized (1-16384 KiB); larger values make scans slower. |
+| `string_recognizers.maxScanMiB` | Scan limit (MiB) | `256` | A scan stops after this many MiB. |
+| `string_recognizers.addComments` | Add comments | `true` | Write comments. |
+| `string_recognizers.defineDataVariables` | Define character arrays | `true` | Define character arrays and length-prefix integers. |
+| `string_recognizers.defineStructures` | Type string structures | `true` | Also type the string structures. |
+| `string_recognizers.addTags` | Tag strings | `false` | Tag each recognized string. |
+| `string_recognizers.showReport` | Show report | `true` | Show a Markdown report after each command. |
+| `string_recognizers.hlilRecognizer` | Recognize strings in decompiled code | `true` | Render recognized strings in the decompiler. |
+| `string_recognizers.hlilIntegerConstants` | Recognize integer constants in decompiled code | `true` | Also render pointer-sized integer constants that point at a string. |
+| `string_recognizers.hlilShortStrings` | Recognize ShortStrings in decompiled code | `false` | Also render `ShortString`s in the decompiler. |
 
 ## Limitations
 
@@ -330,20 +358,71 @@ Under **Settings > String Recognizers**:
 * Data variables are typed, not named; the `[SR]` comment and the array
   carry the text.
 
-## How it was tested
+## Prior art
 
-The parsers live in `string_recognizers/core` (standard library only) and are
-tested with byte vectors taken from real sources (Delphi literals and RTTI
-names copied from Delphi-built executables, `BSTR`s from `SysAllocString`,
-`UNICODE_STRING` / `ANSI_STRING` from `RtlInitUnicodeString` /
-`RtlInitAnsiString`), with layouts assembled by hand from the MS STL,
-libstdc++, libc++ and Free Pascal RTL sources and the PE format specification,
-with builder/parser round trips, and with 2000 seeded fuzz iterations per
-parser (fewer for whole PE images and full scans; every parser returns a
-result or raises its own `ParseError`; no other exception escapes). The
-scanners were also run over two Delphi-built Inno Setup uninstallers (32- and
-64-bit): Delphi literals, about 1400 RTTI class names each and the 490 string
-table entries are found in under a second each with the default settings.
+The tools below took on these strings long before this plugin did, and most
+of them do much more than it does. String Recognizers is a small,
+independent helper that covers part of the same ground inside Binary Ninja.
+Many thanks to their authors for building these tools and sharing what they
+learned:
+
+- [FLOSS](https://github.com/mandiant/flare-floss) (FLARE Obfuscated String
+  Solver) by Mandiant (Apache-2.0) recovers stack strings, tight strings and
+  strings that a program decodes with its own routines, which it emulates.
+  This plugin covers only a small part of that: constant stack writes in one
+  function's MLIL and simple single-key decodings. For strings decoded at
+  run time, FLOSS is the tool to use.
+- [IDR](https://github.com/crypto2011/IDR) (Interactive Delphi Reconstructor)
+  by crypto2011 (MIT) is a long-standing standalone decompiler for Delphi
+  executables that recovers classes, RTTI and string literals, and much
+  more.
+- [DelphiHelper](https://github.com/eset/DelphiHelper) by ESET (BSD 2-Clause
+  license, FreeBSD variant) is an IDA Pro plugin that parses Delphi RTTI
+  structures (VMTs, field and method tables) and DFM forms.
+- [Dhrake](https://github.com/huettenhain/dhrake) by huettenhain (no license
+  stated) is a set of Ghidra scripts that apply IDR's symbols and build Delphi
+  class and VMT structures.
+- [Delphi Ninja](https://github.com/ImNotAVirus/delphi_ninja) by ImNotAVirus
+  (MIT) is a Binary Ninja plugin that finds Delphi class VMTs and defines
+  structures for them, and
+  [BinjaDelphiMapper](https://github.com/CTM1/BinjaDelphiMapper) by CTM1 (MIT)
+  is a Binary Ninja plugin that names Delphi functions from an IDR map file.
+  Both work on classes and functions; this plugin looks only at strings and
+  can be used alongside them.
+
+The decompiler rendering relies on Binary Ninja's own `StringRecognizer` API
+by Vector 35.
+
+No code from these projects is used; this implementation follows the public
+format documentation: Embarcadero's DocWiki ("Internal Data Formats
+(Delphi)" and the `vmt*` offset constants of the `System` unit), the Free
+Pascal Programmer's Guide, Microsoft's documentation of
+`BSTR`, `UNICODE_STRING` / `ANSI_STRING`, string table and version resources
+and the PE format, and the memory layouts of `std::basic_string` objects as
+the public headers of the Microsoft STL, libstdc++ and libc++ declare them
+(only the layouts are used, to read the objects; no library code is
+included). String Recognizers is not affiliated with or endorsed by Mandiant,
+crypto2011, ESET, huettenhain, ImNotAVirus, CTM1, Vector 35, Embarcadero,
+the Free Pascal team, Microsoft, or the GCC or LLVM projects. If a credit
+here is wrong or missing, please open an issue so that it can be corrected.
+
+## Development
+
+The parsers live in `string_recognizers/core` (standard library only). All
+test data is synthetic and generated by the tests themselves: Delphi, Free
+Pascal, `BSTR`, `UNICODE_STRING` / `ANSI_STRING` and `std::string` objects and
+PE images are assembled byte by byte from the documented layouts (see
+`tests/_fixtures.py` and `tests/_pe.py`); no bytes are taken from third-party
+programs. The tests also use builder/parser round trips and 2000 seeded fuzz
+iterations per parser (fewer for full scans; every parser returns a result or
+raises its own `ParseError`; no other exception escapes). Hostile PE resource
+trees (overlapping or shared directories, huge names and version values) and
+scan inputs (many structures sharing one buffer, long runs of `FF` bytes) are
+tested for bounded work. In addition, the scanners were run by hand over two
+Delphi-built Inno Setup uninstallers (32- and 64-bit; not included in this
+repository): Delphi literals, about 1400 RTTI class names each and the 490
+string table entries were found in under a second each with the default
+settings.
 
 The Binary Ninja side (`bn_adapter.py`, `plugin.py`) is tested against an
 offline stand-in of the Binary Ninja API in `tests/fake_binaryninja`. When a
@@ -352,12 +431,26 @@ compares that stand-in with the installed Python API sources (function
 signatures, attributes, enum values); it was run against Binary Ninja 6.0.
 The automated tests do not drive a running Binary Ninja.
 
+Run the tests the way CI does (CPython 3.10 to 3.13 on Linux, Windows and
+macOS); the last command fails when the line and branch coverage of
+`string_recognizers/core` drops below 90%:
+
 ```
-python -m pytest tests/ -v
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
 
-The test suite passes on CPython 3.10 to 3.14 and needs only `pytest`.
+| Environment variable | Effect |
+| --- | --- |
+| `BN_PYTHON_API` | Directory that contains the `binaryninja` Python package of the installation `tests/test_fake_api_conformance.py` compares the stand-in with (default: the usual installation folders; the test is skipped when none is found, as on CI). |
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto; see [LICENSE](LICENSE).
+`.github/workflows/release.yml` is the release workflow of Vector 35's
+[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT License),
+kept unmodified as that file invites plugin repositories to do. All test
+data is synthetic and generated by the tests (see [Development](#development));
+the repository contains no third-party files besides that workflow.
+
+MIT, see [LICENSE](LICENSE).

@@ -1,11 +1,13 @@
 import random
+import struct
 
 import pytest
 
 from _fixtures import (BSTR_HELLO, DELPHI_ANSI_SET_X64, DELPHI_UNICODE_FALSE_X64, DELPHI_UNICODE_TRUE_X64, Image,
                        Recorder, SHORT_TCOMPONENT, unicode_string_x64, utf16z)
+from string_recognizers.core import scanner as scanner_module
 from string_recognizers.core.bstr import build_bstr
-from string_recognizers.core.delphi import build_ansi_string, build_unicode_string
+from string_recognizers.core.delphi import build_ansi_string, build_fpc_string, build_unicode_string
 from string_recognizers.core.models import RecognizedString
 from string_recognizers.core.reader import FlatMemory
 from string_recognizers.core.scanner import (PRIORITY, ScanConfig, recognize_at, recognize_pointer, resolve_overlaps,
@@ -156,6 +158,68 @@ def test_scan_truncation_and_cancellation():
                                                                                      config.short_strings else
                                                                                      bytes(8 * 5000))
         assert scan(data, config=config, should_cancel=cancel).cancelled
+
+
+def _shared_buffer_structures(count=2048, units=0x7FFF):
+    """``count`` aligned UNICODE_STRINGs whose Buffer all point at one buffer of ``units`` 'A' characters."""
+    buffer_at = BASE + 16 * count
+    headers = struct.pack("<HHIQ", 2 * units, 2 * units, 0, buffer_at) * count
+    return headers + "A".encode("utf-16-le") * units + b"\x00\x00"
+
+
+def test_scan_collection_is_bounded_by_text(monkeypatch):
+    data = _shared_buffer_structures()
+    cap = 1 << 20
+    monkeypatch.setattr(scanner_module, "MAX_SCAN_CHARS", cap)
+    outcome = scan(data, base=BASE, config=ScanConfig(delphi=False))
+    assert outcome.truncated and not outcome.cancelled and outcome.results
+    assert {r.kind for r in outcome.results} == {"unicode-string"}
+    assert sum(len(r.value) for r in outcome.results) <= cap + 0xFFFF
+
+
+def test_scan_collection_is_bounded_by_count():
+    data = _shared_buffer_structures(count=256, units=8)
+    outcome = scan(data, base=BASE, config=ScanConfig(delphi=False, max_results=8))
+    assert outcome.truncated and len(outcome.results) == 8
+    assert len(scan(data, base=BASE, config=ScanConfig(delphi=False)).results) == 256  # uncapped: every one
+
+
+def _count_calls(monkeypatch, name):
+    calls = []
+    real = getattr(scanner_module, name)
+
+    def counting(*args):
+        calls.append(args)
+        return real(*args)
+
+    monkeypatch.setattr(scanner_module, name, counting)
+    return calls
+
+
+def test_runs_of_ff_bytes_cost_a_few_literal_checks(monkeypatch):
+    delphi_calls = _count_calls(monkeypatch, "_delphi_at")
+    fpc_calls = _count_calls(monkeypatch, "_fpc_at")
+    data = b"\xff" * (1 << 20)  # erased flash, padding
+    for config in (ScanConfig(windows_structs=False), ScanConfig(windows_structs=False, fpc=True),
+                   ScanConfig(windows_structs=False, ptrsize=4)):
+        delphi_calls.clear()
+        fpc_calls.clear()
+        assert scan(data, config=config).results == ()
+        assert len(delphi_calls) <= 16 and len(fpc_calls) <= 16
+
+
+def test_literals_right_after_a_run_of_ff_bytes_are_found():
+    legacy, _ = build_ansi_string("Legacy literal after padding", legacy=True)
+    data = b"\xff" * 61 + legacy + bytes(8)  # its refCnt continues the run
+    found = scan(data, config=ScanConfig(ptrsize=4, windows_structs=False)).results
+    assert [(r.value, r.detail("header")) for r in found] == [("Legacy literal after padding", "legacy")]
+    fpc, _ = build_fpc_string("FPC literal after padding", legacy=True, codepage=1252)
+    data = b"\xff" * 61 + fpc + bytes(8)  # its 8-byte Ref continues the run
+    found = scan(data, config=ScanConfig(fpc=True, windows_structs=False)).results
+    assert [(r.value, r.detail("header")) for r in found] == [("FPC literal after padding", "fpc64-legacy")]
+    modern, _ = build_ansi_string("modern literal", 8)
+    data = b"\xff" * 33 + modern + b"\xff" * 40 + modern + bytes(8)
+    assert [r.value for r in scan(data, config=ScanConfig(windows_structs=False)).results] == ["modern literal"] * 2
 
 
 def test_resolve_overlaps_prefers_priority_then_position():

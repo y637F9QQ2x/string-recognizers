@@ -1,3 +1,6 @@
+# String Recognizers is a Binary Ninja plugin, not an installable Python distribution.
+# This file only configures the development tools.
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib -q"
@@ -7,5 +10,6 @@ source = ["string_recognizers"]
 branch = true
 
 [tool.coverage.report]
+include = ["string_recognizers/core/*"]
 show_missing = true
 fail_under = 90

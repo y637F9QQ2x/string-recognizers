@@ -425,7 +425,7 @@ def test_annotating_a_partial_stored_scan_keeps_the_other_comments(settings, mon
     view, state = _stored_partially(monkeypatch)
     scanned = state.annotations.scan
     assert len(scanned) == 3 and all(MARKER in view.comments[a] for a in scanned)
-    summary = plugin.annotate_last_command(view)
+    summary = plugin.annotate_last_command(view).summary
     assert summary is not None and summary.comments == 0
     assert all(MARKER in view.comments[a] for a in scanned)  # results 2 and 3 were not stripped as stale
     assert adapter.load_state(view).annotations.scan == scanned  # still recorded for the next full scan
@@ -452,7 +452,7 @@ def test_export_and_report_say_results_are_missing(settings, monkeypatch, tmp_pa
     view, _state = _stored_partially(monkeypatch)
     target = tmp_path / "out.csv"
     bn.queue_response("get_save_filename_input", str(target))
-    assert plugin.export_last_command(view) == str(target)
+    assert plugin.export_last_command(view).path == str(target)
     message = bn.MESSAGES[-1][1]
     assert "Exported 1 strings" in message and "only 1 of the scan's 3 results are stored" in message
     assert "1024 characters" in message
@@ -506,7 +506,7 @@ def test_clear_dialog_and_message_cover_structure_types(settings):
     named = bn.Type.named_type_from_registered_type(view, "UNICODE_STRING")
     view.define_user_data_var(DATA + 0x800, named)
     bn.queue_response("get_choice_input", 0)
-    summary = plugin.clear_command(view)
+    summary = plugin.clear_command(view).summary
     (_name, (_prompt, _title, choices)) = bn.PROMPTS[-1]
     assert "structure types" in choices[0] and "keep the data variables and structure types" in choices[1]
     assert summary.types >= 1 and "UNICODE_STRING" in view.types and "DelphiStrRec" not in view.types

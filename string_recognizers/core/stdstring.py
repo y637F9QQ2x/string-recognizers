@@ -2,8 +2,11 @@
 
 Every layout is supported for 1-, 2- and 4-byte characters (``char``,
 ``wchar_t`` / ``char16_t`` on Windows, ``wchar_t`` / ``char32_t`` elsewhere)
-and for little- and big-endian targets.  Layouts (P = pointer size, C =
-character size; sizes and capacities count characters):
+and for little- and big-endian targets.  Only the memory layout of the
+objects is used, so that strings in a binary can be read; this module
+contains no code of these libraries.  The layouts, with field names as the
+libraries' public headers and debug information show them (P = pointer size,
+C = character size; sizes and capacities count characters):
 
 * **MSVC** (Microsoft STL ``basic_string``; 16 + 2P bytes)::
 

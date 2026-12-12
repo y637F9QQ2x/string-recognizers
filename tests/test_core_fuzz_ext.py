@@ -4,6 +4,8 @@ prefixes, PE resources, RTTI / heap / chain scans, the extended operation syntax
 Every strict reader returns a well-formed result or raises ParseError; nothing else escapes."""
 
 import random
+import struct
+import time
 
 import pytest
 
@@ -100,21 +102,73 @@ def test_fuzz_prefixes():
     assert accepted > 200
 
 
+RESOURCE_ROOT = 0x1000
+TRANSLATION_KEY = "Translation\x00".encode("utf-16-le")
+
+
+def _resource_layout(image):
+    """Directory, entry, data-entry and name offsets (from the root) of a well-formed resource tree."""
+    directories, entries, data_entries, names = [], [], [], []
+
+    def walk(offset):
+        directories.append(offset)
+        named, ids = struct.unpack_from("<HH", image, RESOURCE_ROOT + offset + 12)
+        for index in range(named + ids):
+            at = offset + 16 + 8 * index
+            entries.append(at)
+            name_field, target = struct.unpack_from("<II", image, RESOURCE_ROOT + at)
+            if name_field & 0x80000000:
+                names.append(name_field & 0x7FFFFFFF)
+            if target & 0x80000000:
+                walk(target & 0x7FFFFFFF)
+            else:
+                data_entries.append(target)
+
+    walk(0)
+    return directories, entries, data_entries, names
+
+
+def _hostile(rng, image, layout):
+    """One hostile edit: an inflated length or count, or an entry aliased to another directory, entry or name."""
+    directories, entries, data_entries, names = layout
+    roll = rng.random()
+    if roll < 0.2:  # wValueLength 0xFFFF in front of a Translation key
+        key = bytes(image).find(TRANSLATION_KEY)
+        image[key - 4:key - 2] = b"\xff\xff"
+    elif roll < 0.35:  # a name of 0xFFFF code units
+        struct.pack_into("<H", image, RESOURCE_ROOT + rng.choice(names), 0xFFFF)
+    elif roll < 0.5:  # a directory of 2048 to 4096 entries
+        struct.pack_into("<HH", image, RESOURCE_ROOT + rng.choice(directories) + 12, 0, rng.randint(2048, 4096))
+    elif roll < 0.7:  # an entry aliased to another directory (also an ancestor: a loop)
+        struct.pack_into("<I", image, RESOURCE_ROOT + rng.choice(entries) + 4, 0x80000000 | rng.choice(directories))
+    elif roll < 0.85:  # an entry aliased to another data entry
+        struct.pack_into("<I", image, RESOURCE_ROOT + rng.choice(entries) + 4, rng.choice(data_entries))
+    else:  # an entry aliased to another name
+        struct.pack_into("<I", image, RESOURCE_ROOT + rng.choice(entries), 0x80000000 | rng.choice(names))
+
+
 def test_fuzz_pe_resources():
     rng = random.Random(SEED)
     template = pe_image([(6, 1, 0x0409, string_table_block(["alpha", "beta"]), 0),
-                         (16, 1, 0x0419, version_resource([(0x0419, 1251)]), 0), ("NAMED", "X", 0, b"abc", 1252)])
-    for _ in range(ITERATIONS // 4):
+                         (16, 1, 0x0419, version_resource([(0x0419, 1251)]), 0), ("NAMED", "X", 0, b"abc", 1252)],
+                        size=0x12000)  # room for inflated directories, so their entries are read, not refused
+    layout = _resource_layout(template)
+    assert len(layout[0]) == 7 and layout[3] and TRANSLATION_KEY in template
+    for _ in range(ITERATIONS):
         image = bytearray(template)
-        for _ in range(rng.randint(1, 16)):
+        for _ in range(rng.randint(0, 3)):
+            _hostile(rng, image, layout)
+        for _ in range(rng.randint(0 if image != template else 1, 16)):
             index = rng.randrange(0, 0x1300) if rng.random() < 0.8 else rng.randrange(0x80, 0x180)
             image[index] = rng.randrange(256)
         memory = FlatMemory(bytes(image), 0x400000)
+        started = time.monotonic()
         for result in pe.string_table_strings(memory, 0x400000):
             check(result)
         assert isinstance(pe.read_resources(memory, 0x400000), list)
-        assert isinstance(pe.version_translations(memory, 0x400000), list)
+        assert len(pe.version_translations(memory, 0x400000)) <= pe._MAX_TRANSLATIONS
         pe.detect_ansi_codepage(memory, 0x400000)
+        assert time.monotonic() - started < 30.0  # algorithmic guard: bounded work per image
 
 
 @pytest.mark.parametrize("config", [

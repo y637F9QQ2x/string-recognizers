@@ -30,6 +30,13 @@ Every candidate must also pass :func:`~.scoring.is_plausible_text`; the
 UTF-16 text of scanned BSTRs and ``UNICODE_STRING`` s must not be
 single-byte data read two bytes at a time (:func:`misread_ascii`).  When
 results overlap, the higher-priority kind wins (order of :data:`PRIORITY`).
+
+One scan collects at most ``4 * max_results`` candidates and
+:data:`MAX_SCAN_CHARS` characters of text; a scan that reaches either cap
+stops and reports itself truncated.  Regular expressions never run over the
+whole buffer in one call: each call covers at most :data:`_REGEX_WINDOW`
+start positions (plus what the longest match needs), so the GIL is released
+regularly; the results are exactly those of one call over the whole buffer.
 """
 
 from __future__ import annotations
@@ -40,7 +47,7 @@ import struct
 from bisect import bisect_left
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from . import bstr, delphi, prefixed, stdstring, winstructs
 from .encodings import CODEPAGES, code_unit_size, normalize_encoding
@@ -52,6 +59,7 @@ from .reader import MAX_ADDRESS, ByteReader, BytesLike, FlatMemory, Memory, chec
 from .scoring import DEFAULT_MAX_SCRIPTS, is_plausible_text, score_text
 
 __all__ = [
+    "MAX_SCAN_CHARS",
     "PRIORITY",
     "ScanConfig",
     "ScanOutcome",
@@ -69,12 +77,22 @@ PRIORITY = ("delphi-unicode", "delphi-ansi", "unicode-string", "ansi-string", "b
             "uleb128-prefixed")
 _RANK = MappingProxyType({kind: index for index, kind in enumerate(PRIORITY)})
 _CANCEL_EVERY = 4096
+#: RTTI scans also poll for cancellation after this many VMTs found.
+_RTTI_CANCEL_EVERY = 64
+#: Characters of text one scan collects at most (the scan stops there and reports itself truncated).
+MAX_SCAN_CHARS = 64 << 20
+#: One scan collects at most this many times ``max_results`` candidates (before overlaps are resolved).
+_RAW_RESULTS_FACTOR = 4
+#: Start positions one regular-expression call examines; the GIL is held for a whole call.
+_REGEX_WINDOW = 1 << 18
 _LITERAL_REFCOUNT = b"\xff\xff\xff\xff"
 _FPC_LITERAL_REFCOUNT = b"\xff" * 8
+_FF_RUN = re.compile(rb"\xff+")
 _LATIN1_UTF16_UNIT = rb"(?:[\x09\x0a\x0d\x20-\x7e\xa0-\xff]\x00)"
 _EVEN_BYTE = b"[" + b"".join(re.escape(bytes((value,))) for value in range(0, 256, 2)) + b"]"
 # RTTI-style names: identifiers, dotted unit names and generic instantiations (TList<System.Integer>).
 _IDENTIFIER_RUN = rb"[A-Za-z_@][0-9A-Za-z_.<>,@$]{%d,}"
+_IDENTIFIER_TAIL = re.compile(rb"[0-9A-Za-z_.<>,@$]*")  # the repeated part of _IDENTIFIER_RUN
 #: Heap reference counts above this are not believed.
 MAX_HEAP_REFCOUNT = 1 << 20
 #: A chain needs at least this many consecutive length-prefixed strings.
@@ -95,6 +113,95 @@ _PLAUSIBLE_TYPE_KINDS = range(0, 23)
 
 class _Cancelled(Exception):
     pass
+
+
+class _Exhausted(Exception):
+    """Raised by :class:`_Sink` once a scan collected more candidates or text than it may keep."""
+
+
+class _Sink(list):  # type: ignore[type-arg]
+    """The candidates one scan collects; raises :class:`_Exhausted` past ``max_count`` or ``max_chars``."""
+
+    def __init__(self, max_count: int, max_chars: int) -> None:
+        super().__init__()
+        self.max_count = max_count
+        self.max_chars = max_chars
+        self.chars = 0
+
+    def append(self, item: RecognizedString) -> None:
+        super().append(item)
+        self.chars += len(item.value)
+        if len(self) > self.max_count or self.chars > self.max_chars:
+            raise _Exhausted
+
+    def extend(self, items: Iterable[RecognizedString]) -> None:
+        for item in items:
+            self.append(item)
+
+    def __iadd__(self, items: Iterable[RecognizedString]) -> "_Sink":  # type: ignore[override]
+        self.extend(items)
+        return self
+
+
+def _windowed(pattern: "re.Pattern[bytes]", data: bytes, longest: int) -> Iterator["re.Match[bytes]"]:
+    """``pattern.finditer(data)`` for a pattern whose matches (lookarounds included) see at most ``longest``
+    bytes, from calls that each cover :data:`_REGEX_WINDOW` start positions and see ``longest - 1`` bytes past
+    them -- so every match is found exactly as one call over the whole buffer finds it."""
+    size = len(data)
+    position = 0
+    while position < size:
+        window = position + _REGEX_WINDOW
+        if window >= size:
+            yield from pattern.finditer(data, position)
+            return
+        resume = window
+        for match in pattern.finditer(data, position, window + longest - 1):
+            if match.start() >= window:
+                break  # found again, whole, by the next window
+            yield match
+            resume = max(window, match.end())
+        position = resume
+
+
+def _runs(found: "re.Pattern[bytes]", run: "re.Pattern[bytes]", data: bytes, width: int,
+          min_units: int) -> Iterator[Tuple[int, int]]:
+    """``(start, end)`` of every match ``found.finditer(data)`` yields, from calls that each examine about
+    :data:`_REGEX_WINDOW` bytes.
+
+    ``found`` matches ``min_units`` or more ``width``-byte units (after a
+    head that is itself a unit) as greedily as ``run`` (any number of
+    units), so a match is a maximal run.  A match ending less than one unit
+    before the end of a window may go on: it is followed window by window
+    with ``run``.  A match that starts less than ``min_units`` units before
+    the end of a window is not seen in it, so the next window starts there.
+    Anything else is exactly what one call over the whole buffer finds.
+    """
+    shortest = width * min_units
+    window = max(_REGEX_WINDOW, shortest + 1)
+    size = len(data)
+    position = 0
+    while position < size:
+        end = position + window
+        if end >= size:
+            for match in found.finditer(data, position):
+                yield match.span()
+            return
+        resume = max(position, end - shortest + 1)
+        for match in found.finditer(data, position, end):
+            start, stop = match.span()
+            if stop + width > end:
+                while True:  # the run reaches the end of the window: follow it
+                    limit = min(size, stop + window)
+                    followed = run.match(data, stop, limit)
+                    stop = followed.end() if followed is not None else stop
+                    if stop + width <= limit or limit >= size:
+                        break
+                yield start, stop
+                resume = stop
+                break
+            yield start, stop
+            resume = max(stop, end - shortest + 1)
+        position = resume
 
 
 def _check_char_sizes(value: object) -> Tuple[int, ...]:
@@ -254,17 +361,24 @@ def _fpc_at(reader: ByteReader, chars: int, base: int, config: ScanConfig,
     return None
 
 
-def _scan_delphi(reader: ByteReader, base: int, config: ScanConfig,
-                 cancel: Callable[[], bool]) -> List[RecognizedString]:
+def _scan_delphi(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
+                 out: List[RecognizedString]) -> None:
     data = reader.data
-    out: List[RecognizedString] = []
     fpc = config.fpc and config.ptrsize == 8
+    # Inside a run of FF bytes the length after a refCnt of -1 is all FF bytes as well (-1 as an Int32, and with
+    # Free Pascal as an Int64), which every reader rejects: only the last positions of a run can start a literal.
+    tail = 15 if fpc else 7
     pos = data.find(_LITERAL_REFCOUNT)
     checks = 0
     while pos >= 0:
         checks += 1
         if checks % _CANCEL_EVERY == 0 and cancel():
             raise _Cancelled
+        run = _FF_RUN.match(data, pos)
+        skip_to = (run.end() if run is not None else pos) - tail
+        if pos < skip_to:
+            pos = data.find(_LITERAL_REFCOUNT, skip_to)
+            continue
         found = _delphi_at(reader, pos + 8, base, config, True)
         if found is not None and not config.plausible(found.value):
             found = None
@@ -277,7 +391,6 @@ def _scan_delphi(reader: ByteReader, base: int, config: ScanConfig,
             pos = data.find(_LITERAL_REFCOUNT, max(found.end - base, pos + 1))
         else:
             pos = data.find(_LITERAL_REFCOUNT, pos + 1)
-    return out
 
 
 def _heap_header_pattern(byteorder: str) -> "re.Pattern[bytes]":
@@ -288,11 +401,11 @@ def _heap_header_pattern(byteorder: str) -> "re.Pattern[bytes]":
     return re.compile(b"(?=(?:" + b"|".join(re.escape(h) for h in headers) + b"))")
 
 
-def _scan_delphi_heap(reader: ByteReader, base: int, config: ScanConfig,
-                      cancel: Callable[[], bool]) -> List[RecognizedString]:
-    out: List[RecognizedString] = []
+def _scan_delphi_heap(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
+                      out: List[RecognizedString]) -> None:
     fpc = config.fpc and config.ptrsize == 8
-    for count, match in enumerate(_heap_header_pattern(config.byteorder).finditer(reader.data), 1):
+    headers = _windowed(_heap_header_pattern(config.byteorder), reader.data, 4)  # every header is 4 bytes
+    for count, match in enumerate(headers, 1):
         if count % _CANCEL_EVERY == 0 and cancel():
             raise _Cancelled
         header = match.start()
@@ -308,7 +421,6 @@ def _scan_delphi_heap(reader: ByteReader, base: int, config: ScanConfig,
             if config.plausible(found.value):
                 out.append(found)
                 break
-    return out
 
 
 def _uint_at(memory: Memory, address: int, width: int, byteorder: str = "little") -> Optional[int]:
@@ -365,8 +477,9 @@ def _rtti_table_names(memory: Memory, table: int, p: int, config: ScanConfig, or
     return out
 
 
-def _rtti_from_vmt(memory: Memory, vmt: int, layout: Tuple[int, ...], config: ScanConfig,
-                   origin: int) -> List[RecognizedString]:
+def _rtti_from_vmt(memory: Memory, vmt: int, layout: Tuple[int, ...], config: ScanConfig, origin: int,
+                   visited: Set[Tuple[int, bool]]) -> List[RecognizedString]:
+    """The RTTI names of the VMT at ``vmt``; a field or method table in ``visited`` was walked already."""
     p = config.ptrsize
     _self_ptr, type_info, field_table, method_table, class_name = layout
     name_ptr = _uint_at(memory, vmt + class_name, p)
@@ -383,7 +496,10 @@ def _rtti_from_vmt(memory: Memory, vmt: int, layout: Tuple[int, ...], config: Sc
             out.append(type_name)
     for offset, fields in ((field_table, True), (method_table, False)):
         table = _uint_at(memory, vmt + offset, p)
-        if table:
+        # A table several VMTs share is walked for the first (lowest) of them only: the names it yields for the
+        # others are the same strings, which overlap resolution would drop again.
+        if table and (table, fields) not in visited:
+            visited.add((table, fields))
             out += _rtti_table_names(memory, table, p, config, origin, fields)
     return out
 
@@ -398,29 +514,35 @@ def _fpc_vmt_names(memory: Memory, vmt: int, config: ScanConfig, origin: int) ->
     return [] if name is None else [name]
 
 
-def _scan_rtti(reader: ByteReader, base: int, config: ScanConfig, memory: Memory,
-               cancel: Callable[[], bool]) -> List[RecognizedString]:
+def _scan_rtti(reader: ByteReader, base: int, config: ScanConfig, memory: Memory, cancel: Callable[[], bool],
+               out: List[RecognizedString]) -> None:
     p = config.ptrsize
     fmt = "<" + ("Q" if p == 8 else "I")
     first = (-base) % p
     count = max(0, (reader.size - first) // p)
     if not count:
-        return []
+        return
     values = struct.unpack_from(f"<{count}{fmt[1]}", reader.data, first)
     layouts = {-layout[0]: layout for layout in _VMT_LAYOUTS[p]}
     origin_base = base + first
-    out: List[RecognizedString] = []
     mask = (1 << (8 * p)) - 1
+    visited: Set[Tuple[int, bool]] = set()
+    hits = 0
     for index, value in enumerate(values):
         if index % (_CANCEL_EVERY * 64) == 0 and index and cancel():
             raise _Cancelled
         slot = origin_base + p * index
         layout = layouts.get(value - slot)
         if layout is not None:
-            out += _rtti_from_vmt(memory, value, layout, config, slot)
+            hits += 1
+            if hits % _RTTI_CANCEL_EVERY == 0 and cancel():
+                raise _Cancelled
+            out += _rtti_from_vmt(memory, value, layout, config, slot, visited)
         elif config.fpc and 0 < value < 1 << 24 and index + 1 < count and (value + values[index + 1]) & mask == 0:
+            hits += 1
+            if hits % _RTTI_CANCEL_EVERY == 0 and cancel():
+                raise _Cancelled
             out += _fpc_vmt_names(memory, slot, config, slot)
-    return out
 
 
 # --------------------------------------------------------------------------- Windows structures, BSTR
@@ -459,13 +581,12 @@ def _counted_terminated(memory: Memory, result: RecognizedString, unit: int) -> 
     return _try_read(memory, result.data_start + result.data_length, unit) == b"\x00" * unit
 
 
-def _scan_counted(reader: ByteReader, base: int, config: ScanConfig, memory: Memory,
-                  cancel: Callable[[], bool], bounds: Tuple[int, int]) -> List[RecognizedString]:
+def _scan_counted(reader: ByteReader, base: int, config: ScanConfig, memory: Memory, cancel: Callable[[], bool],
+                  bounds: Tuple[int, int], out: List[RecognizedString]) -> None:
     p = config.ptrsize
     size = winstructs.struct_size(p)
     unpack = struct.Struct("<HHIQ" if p == 8 else "<HHI").unpack_from
     data = reader.data
-    out: List[RecognizedString] = []
     limit = min(config.max_string_bytes, winstructs.MAX_COUNTED_BYTES)
     need = max(config.min_length, 1)
     strict = not config.relaxed_counted
@@ -503,20 +624,18 @@ def _scan_counted(reader: ByteReader, base: int, config: ScanConfig, memory: Mem
                 result = None
         if result is not None:
             out.append(result)
-    return out
 
 
-def _scan_bstr(reader: ByteReader, base: int, config: ScanConfig,
-               cancel: Callable[[], bool]) -> List[RecognizedString]:
+def _scan_bstr(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
+               out: List[RecognizedString]) -> None:
     need = max(config.min_length, 1)
-    out: List[RecognizedString] = []
     data = reader.data
     # Fast path: unaligned runs of Latin-1 UTF-16 text, preceded by their byte length.
     pattern = re.compile(_LATIN1_UTF16_UNIT + b"{%d,}" % need)
-    for count, match in enumerate(pattern.finditer(data), 1):
+    unit_run = re.compile(_LATIN1_UTF16_UNIT + b"*")
+    for count, (start, _end) in enumerate(_runs(pattern, unit_run, data, 2, need), 1):
         if count % _CANCEL_EVERY == 0 and cancel():
             raise _Cancelled
-        start = match.start()
         if start < 4:
             continue
         try:
@@ -530,7 +649,8 @@ def _scan_bstr(reader: ByteReader, base: int, config: ScanConfig,
     high = b"[\\x00-\\xff]\\x00\\x00" if limit <= 0xFFFF else b"[\\x00-\\xff][\\x00-\\xff]\\x00"
     anchor = re.compile(b"(?=" + _EVEN_BYTE + high + b"(?!\\x00\\x00))", re.S)
     alignment = (-base) % 4
-    for count, match in enumerate(anchor.finditer(data), 1):
+    # The anchor sees 6 bytes: the 4-byte length and the 2 bytes its negative lookahead checks.
+    for count, match in enumerate(_windowed(anchor, data, 6), 1):
         if count % _CANCEL_EVERY == 0 and cancel():
             raise _Cancelled
         prefix = match.start()
@@ -546,26 +666,23 @@ def _scan_bstr(reader: ByteReader, base: int, config: ScanConfig,
             continue
         if config.plausible(result.value) and not misread_ascii(result.value):
             out.append(result)
-    return out
 
 
 # --------------------------------------------------------------------------- ShortStrings and chains
 
 
-def _scan_short(reader: ByteReader, base: int, config: ScanConfig,
-                cancel: Callable[[], bool]) -> List[RecognizedString]:
+def _scan_short(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
+                out: List[RecognizedString]) -> None:
     need = max(config.min_length, 1)
     pattern = re.compile(_IDENTIFIER_RUN % (need - 1))
     data = reader.data
-    out: List[RecognizedString] = []
-    for count, match in enumerate(pattern.finditer(data), 1):
+    for count, (start, end) in enumerate(_runs(pattern, _IDENTIFIER_TAIL, data, 1, need), 1):
         if count % _CANCEL_EVERY == 0 and cancel():
             raise _Cancelled
-        start = match.start()
         if start == 0:
             continue
         length = data[start - 1]
-        if length < need or length > match.end() - start or 0x20 <= length <= 0x7E:
+        if length < need or length > end - start or 0x20 <= length <= 0x7E:
             continue
         try:
             result = delphi._read_short(reader, start - 1, config.short_encoding, base, 1, False)
@@ -573,7 +690,6 @@ def _scan_short(reader: ByteReader, base: int, config: ScanConfig,
             continue
         if config.plausible(result.value):
             out.append(result)
-    return out
 
 
 def _chain_entry(reader: ByteReader, pos: int, width: int, encoding: str, units: str, base: int,
@@ -586,18 +702,18 @@ def _chain_entry(reader: ByteReader, pos: int, width: int, encoding: str, units:
     return result if config.plausible(result.value, 1) else None
 
 
-def _scan_chains(reader: ByteReader, base: int, config: ScanConfig,
-                 cancel: Callable[[], bool]) -> List[RecognizedString]:
+def _scan_chains(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
+                 out: List[RecognizedString]) -> None:
     need = max(config.min_length, 1)
-    out: List[RecognizedString] = []
-    forms = ((1, "utf-8", "bytes", re.compile(rb"[\x20-\x7e]{%d,}" % need)),
-             (2, "utf-16-le", "code_units", re.compile(rb"(?:[\x20-\x7e]\x00){%d,}" % need)))
-    for width, encoding, units, pattern in forms:
+    forms = ((1, "utf-8", "bytes", re.compile(rb"[\x20-\x7e]{%d,}" % need), re.compile(rb"[\x20-\x7e]*")),
+             (2, "utf-16-le", "code_units", re.compile(rb"(?:[\x20-\x7e]\x00){%d,}" % need),
+              re.compile(rb"(?:[\x20-\x7e]\x00)*")))
+    for width, encoding, units, pattern, unit_run in forms:
         covered = 0
-        for count, match in enumerate(pattern.finditer(reader.data), 1):
+        for count, (match_start, _end) in enumerate(_runs(pattern, unit_run, reader.data, width, need), 1):
             if count % _CANCEL_EVERY == 0 and cancel():
                 raise _Cancelled
-            pos = match.start() - width
+            pos = match_start - width
             if pos < covered:
                 continue
             chain: List[RecognizedString] = []
@@ -612,16 +728,14 @@ def _scan_chains(reader: ByteReader, base: int, config: ScanConfig,
                     _TEXT_RUN.fullmatch(reader.data, start, pos):
                 out += [_with_details(entry, ("source", "chain")) for entry in chain]
                 covered = pos
-    return out
 
 
-def _scan_std(reader: ByteReader, base: int, config: ScanConfig, memory: Memory,
-              cancel: Callable[[], bool]) -> List[RecognizedString]:
+def _scan_std(reader: ByteReader, base: int, config: ScanConfig, memory: Memory, cancel: Callable[[], bool],
+              out: List[RecognizedString]) -> None:
     p = config.ptrsize
     layouts = stdstring.expand_compiler(config.std_compiler)
     options = [stdstring._Options(base, memory, "utf-8", max(config.min_length, 1), config.max_string_bytes, False,
                                   size, config.byteorder) for size in config.std_char_sizes]
-    out: List[RecognizedString] = []
     for count, offset in enumerate(range((-base) % p, reader.size - p + 1, p)):
         if count % _CANCEL_EVERY == 0 and count and cancel():
             raise _Cancelled
@@ -638,7 +752,6 @@ def _scan_std(reader: ByteReader, base: int, config: ScanConfig, memory: Memory,
                     break
             if found:
                 break
-    return out
 
 
 def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None, memory: Optional[Memory] = None,
@@ -652,7 +765,9 @@ def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None,
     point: by default the data itself when ``memory`` is not given, anywhere
     otherwise; values outside it are rejected without a read.
     ``should_cancel`` is polled regularly; a cancelled scan returns what it
-    found so far.
+    found so far.  A scan that collects ``4 * max_results`` candidates or
+    :data:`MAX_SCAN_CHARS` characters of text stops there and is
+    ``truncated``, as is one with more than ``max_results`` results.
     """
     config = config if config is not None else ScanConfig()
     if not isinstance(config, ScanConfig):
@@ -665,29 +780,31 @@ def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None,
     elif not (isinstance(pointer_range, tuple) and len(pointer_range) == 2):
         raise TypeError("pointer_range must be a (start, end) tuple")
     cancel = should_cancel if should_cancel is not None else (lambda: False)
-    found: List[RecognizedString] = []
-    cancelled = False
+    found = _Sink(_RAW_RESULTS_FACTOR * config.max_results, MAX_SCAN_CHARS)
+    cancelled = exhausted = False
     try:
         if config.delphi:
-            found += _scan_delphi(reader, base, config, cancel)
+            _scan_delphi(reader, base, config, cancel, found)
         if config.delphi_heap:
-            found += _scan_delphi_heap(reader, base, config, cancel)
+            _scan_delphi_heap(reader, base, config, cancel, found)
         if config.delphi_rtti:
-            found += _scan_rtti(reader, base, config, source, cancel)
+            _scan_rtti(reader, base, config, source, cancel, found)
         if config.windows_structs:
-            found += _scan_counted(reader, base, config, source, cancel, pointer_range)
+            _scan_counted(reader, base, config, source, cancel, pointer_range, found)
         if config.bstr:
-            found += _scan_bstr(reader, base, config, cancel)
+            _scan_bstr(reader, base, config, cancel, found)
         if config.std_strings:
-            found += _scan_std(reader, base, config, source, cancel)
+            _scan_std(reader, base, config, source, cancel, found)
         if config.short_strings:
-            found += _scan_short(reader, base, config, cancel)
+            _scan_short(reader, base, config, cancel, found)
         if config.prefixed_chains:
-            found += _scan_chains(reader, base, config, cancel)
+            _scan_chains(reader, base, config, cancel, found)
     except _Cancelled:
         cancelled = True
+    except _Exhausted:
+        exhausted = True
     results = resolve_overlaps(found)
-    truncated = len(results) > config.max_results
+    truncated = exhausted or len(results) > config.max_results
     return ScanOutcome(tuple(results[:config.max_results]), truncated, cancelled)
 
 

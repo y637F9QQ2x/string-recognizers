@@ -1,6 +1,7 @@
 """Key, word and chained operations, directives, automatic decode detection and overwritten stack buffers."""
 
 import random
+import time
 
 import pytest
 
@@ -205,3 +206,115 @@ def test_recover_stack_strings_auto():
     strings, decodings = recover_stack_strings_auto(reused)
     assert {(s.value, s.overwritten) for s in strings} >= {("second payload", False), ("first payload", True)}
     assert recover_stack_strings_auto([]) == ((), ())
+
+
+# --------------------------------------------------------------------------- history: reference, bounds, cancellation
+
+
+def _reference_history(writes, max_snapshots=stackstring.MAX_SNAPSHOTS):
+    """The overwrite history as the plugin computed it before blocks were tracked incrementally (an oracle)."""
+
+    def blob(run, cells):
+        return stackstring.StackBlob(run[0], bytes(cells[o][0] for o in run), tuple(cells[o][1] for o in run))
+
+    def run_around(cells, offset):
+        lo = hi = offset
+        while lo - 1 in cells:
+            lo -= 1
+        while hi + 1 in cells:
+            hi += 1
+        return list(range(lo, hi + 1))
+
+    cells, dirty, snapshots, seen = {}, set(), [], set()
+    for index, write in enumerate(writes):
+        replaced = [write.offset + k for k, value in enumerate(write.data)
+                    if cells.get(write.offset + k) is not None and cells[write.offset + k][0] and value
+                    and cells[write.offset + k][0] != value]
+        if replaced:
+            run = run_around(cells, replaced[0])
+            if replaced[0] in dirty or not dirty.intersection(run):
+                dirty.difference_update(run)
+                if len(snapshots) < max_snapshots:
+                    version = blob(run, cells)
+                    if (version.offset, version.data) not in seen:
+                        seen.add((version.offset, version.data))
+                        snapshots.append(version)
+            dirty.update(replaced)
+        for k, value in enumerate(write.data):
+            cells[write.offset + k] = (value, index)
+    final, run = [], []
+    for offset in sorted(cells):
+        if run and offset != run[-1] + 1:
+            final.append(blob(run, cells))
+            run = []
+        run.append(offset)
+    if run:
+        final.append(blob(run, cells))
+    return tuple(final), tuple(snapshots)
+
+
+def test_history_matches_the_reference_on_random_writes():
+    rng = random.Random(77)
+    alphabet = b"\x00\x00abcXYZ"
+    for _ in range(2000):
+        writes = []
+        for _ in range(rng.randint(0, 40)):
+            if writes and rng.random() < 0.3:  # reuse a buffer: write again where an earlier write went
+                offset = rng.choice(writes).offset + rng.randint(-2, 2)
+            else:
+                offset = rng.randrange(-96, 0)
+            data = bytes(rng.choice(alphabet) for _ in range(rng.randint(1, 8)))
+            writes.append(StackWrite(offset, data, rng.randrange(1 << 20)))
+        assert assemble_stack_history(writes) == _reference_history(writes), writes
+
+
+def test_many_overwrites_of_one_large_block_stay_fast(monkeypatch):
+    blobs = []
+    real = stackstring._blob
+
+    def counting(run, cells):
+        blobs.append(len(run))
+        return real(run, cells)
+
+    monkeypatch.setattr(stackstring, "_blob", counting)
+    size = 16 * 1024
+    writes = []
+    for sweep, text in enumerate((b"AAAAAAAA", b"BBBBBBBB", b"CCCCCCCC")):  # a 16 KiB buffer, rewritten twice
+        writes += [StackWrite(-size + offset, text, 0x1000 * sweep + offset) for offset in range(0, size, 8)]
+    writes = writes[:2048 + 4000]  # 4000 eight-byte overwrites over the block
+    started = time.monotonic()
+    final, overwritten = assemble_stack_history(writes)
+    assert time.monotonic() - started < 30.0  # algorithmic guard, not a benchmark
+    assert len(final) == 1 and len(final[0].data) == size
+    assert [b.data[:8] for b in overwritten] == [b"AAAAAAAA", b"BBBBBBBB"]
+    assert len(blobs) == len(overwritten) + len(final)  # one block walk per recorded version, none per write
+
+
+def test_snapshot_assembly_is_capped(monkeypatch):
+    monkeypatch.setattr(stackstring, "_MAX_SNAPSHOT_BUILD_BYTES", 10)
+    writes = []
+    for index, word in enumerate((b"aaaa", b"bbbb", b"cccc", b"dddd")):
+        writes += _writes(-0x10, word, 0x100 * (index + 1))
+    _final, overwritten = assemble_stack_history(writes)
+    assert [b.data for b in overwritten] == [b"aaaa\x00", b"bbbb\x00"]  # 5 + 5 bytes assembled, then no more
+
+
+def test_stack_string_recovery_can_be_cancelled_between_blocks():
+    texts = [b"first block text\x00", b"second block text\x00", b"third block text\x00"]
+    writes = []
+    for number, text in enumerate(texts):
+        writes += [StackWrite(-0x400 + 0x100 * number + i, text[i:i + 4], 0x1000 * (number + 1) + i)
+                   for i in range(0, len(text), 4)]
+    full, _decodings = recover_stack_strings_auto(writes, should_cancel=lambda: False)
+    assert [s.value for s in full] == ["first block text", "second block text", "third block text"]
+    polls = []
+
+    def after_one_block():
+        polls.append(1)
+        return len(polls) > 1
+
+    strings, _chosen = recover_stack_strings_auto(writes, should_cancel=after_one_block)
+    assert [s.value for s in strings] == ["first block text"] and len(polls) == 2  # polled before each block
+    assert recover_stack_strings(writes, should_cancel=lambda: True) == ()
+    plain = [StackWrite(-0x40 + i, b"abcdefgh\x00"[i:i + 4], 0x10 + i) for i in range(0, 9, 4)]
+    assert [s.value for s in recover_stack_strings(plain, should_cancel=lambda: False)] == ["abcdefgh"]

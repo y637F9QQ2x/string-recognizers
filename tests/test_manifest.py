@@ -74,6 +74,8 @@ def test_metadata_values(manifest):
     assert manifest["platforms"] == ["Darwin", "Linux", "Windows"]
     assert set(manifest["installinstructions"]) == set(manifest["platforms"])
     assert all(isinstance(v, str) and v for v in manifest["installinstructions"].values())
+    assert set(manifest["installinstructions"].values()) == {
+        "Install via the Extension Manager (Plugins > Manage Extensions)."}
     assert manifest["dependencies"] == {}
     long = manifest["longdescription"]
     assert long.strip() and "[SR]" in long and "Clear Annotations" in long
@@ -91,7 +93,7 @@ def test_name_and_description(manifest):
 
 
 def test_version(manifest):
-    assert VERSION_RE.match(manifest["version"]) and manifest["version"] == "1.0.0"
+    assert VERSION_RE.match(manifest["version"]) and manifest["version"] == "1.0.1"
     from string_recognizers import __version__
 
     assert __version__ == manifest["version"]
@@ -102,14 +104,86 @@ def test_license(manifest):
     assert manifest["license"] == {"name": "MIT", "text": MIT_TEXT}
 
 
+def test_plugin_json_bytes():
+    raw = (ROOT / "plugin.json").read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf") and b"\r" not in raw
+    document = json.loads(raw.decode("utf-8"))
+    assert raw.decode("utf-8") == json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+
+
 def test_repository_files():
-    for name in ("README.md", "LICENSE", "plugin.json", "__init__.py", ".gitignore", "pyproject.toml"):
+    for name in ("README.md", "LICENSE", "plugin.json", "__init__.py", ".gitignore", ".gitattributes",
+                 "pyproject.toml", ".github/workflows/ci.yml", ".github/workflows/release.yml"):
         assert (ROOT / name).is_file(), name
+    assert (ROOT / ".gitattributes").read_bytes() == b"* text=auto eol=lf\n"
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
-    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage"} <= set(gitignore)
+    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage",
+            "htmlcov/"} <= set(gitignore)
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert pyproject.split("\n", 1)[0] == ("# String Recognizers is a Binary Ninja plugin, not an installable Python "
+                                           "distribution.")
     assert "[tool.pytest.ini_options]" in pyproject
     assert 'testpaths = ["tests"]' in pyproject and 'addopts = "--import-mode=importlib -q"' in pyproject
+    assert 'include = ["string_recognizers/core/*"]' in pyproject and "fail_under = 90" in pyproject
+    assert "branch = true" in pyproject
+
+
+def test_ci_runs_the_full_matrix_with_the_coverage_gate():
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
+                   "fail-fast: false", 'pytest "coverage[toml]"', "coverage run -m pytest", "coverage report"):
+        assert needle in ci, needle
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "Vector35/plugin_actions@v1" in release and "workflow_dispatch" in release
+
+
+def test_readme_has_no_ai_wording_and_no_byline():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    lowered = readme.lower()
+    for phrase in ("co-authored" + "-by", "generated " + "with", "anthro" + "pic", "clau" + "de", "chat" + "gpt",
+                   "open" + "ai", "created by", "author:"):
+        assert phrase not in lowered, phrase
+    # No byline: the copyright holder is named in LICENSE and plugin.json only.
+    assert "Kazuma Matsumoto" not in readme
+    assert readme.rstrip().endswith("\n\nMIT, see [LICENSE](LICENSE).")
+    license_section = readme.split("\n## License\n", 1)[1]
+    assert "\n## " not in license_section
+    # The one third-party file (Vector 35's release workflow, MIT) is credited where the licence is stated.
+    assert "release.yml" in license_section and "Vector35/sample_plugin" in license_section
+    assert "MIT License" in license_section
+
+
+def test_readme_sections_and_prior_art():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    headings = re.findall(r"^## (.+)$", readme, re.M)
+    for heading in ("Installation", "Commands", "Settings", "Limitations", "Prior art", "Development", "License"):
+        assert heading in headings, heading
+    prior_art = readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0]
+    for credited in ("FLOSS", "Mandiant", "Apache-2.0", "IDR", "crypto2011", "DelphiHelper", "ESET", "BSD 2-Clause",
+                     "Dhrake", "huettenhain", "no license stated", "Delphi Ninja", "ImNotAVirus", "BinjaDelphiMapper",
+                     "CTM1", "(MIT)", "StringRecognizer", "Vector 35"):
+        assert credited in " ".join(prior_art.split()), credited
+    flat = " ".join(prior_art.split())
+    assert "No code from these projects is used; this implementation follows the public" in flat
+    assert "not affiliated with or endorsed by" in flat
+    # Credit, not comparison: no claim of being first, best or better than the projects credited.
+    words = set(re.findall(r"[a-z]+", prior_art.lower()))
+    assert not words & {"first", "best", "better", "faster", "superior", "unlike", "outperforms"}
+    development = readme.split("\n## Development\n", 1)[1].split("\n## ", 1)[0]
+    assert "coverage run -m pytest" in development and "coverage report" in development
+    assert "`BN_PYTHON_API`" in development
+    assert "All test data is synthetic" in " ".join(development.split())
+
+
+def test_test_data_is_synthetic():
+    """The shared known-answer vectors are built by the tests, not copied from third-party programs."""
+    fixtures = (ROOT / "tests" / "_fixtures.py").read_text(encoding="utf-8")
+    assert "every byte vector here is synthetic" in fixtures
+    lowered = fixtures.lower()
+    for phrase in ("copied from", "unins0", "keepass", "oleaut32.dll", "ntdll.dll"):
+        assert phrase not in lowered, phrase
+    assert not [p for p in (ROOT / "tests").rglob("*") if p.is_file() and p.suffix.lower() in
+                {".exe", ".dll", ".sys", ".bin", ".dmp", ".bndb", ".so", ".dylib"}]
 
 
 def test_readme_documents_every_command_and_setting():
@@ -118,6 +192,8 @@ def test_readme_documents_every_command_and_setting():
 
     for _method, name, *_rest in plugin.COMMANDS:
         assert f"`{name}`" in readme, name
+        assert f"Plugins > String Recognizers > {name} |" in readme, name  # the menu path of every command
         assert name in json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))["longdescription"], name
-    for name, _props in plugin.SETTINGS:
+    for name, props in plugin.SETTINGS:
         assert f"string_recognizers.{name}" in readme, name
+        assert f"| `string_recognizers.{name}` | {props['title']} |" in readme, name  # and its title

@@ -1,10 +1,14 @@
+import struct
+
 import binaryninja as bn
 import pytest
 
 import _mlil as il
 from _fixtures import BSTR_HELLO, DELPHI_ANSI_SET_X64, DELPHI_UNICODE_TRUE_X64, Image
 from string_recognizers import bn_adapter as adapter
+from string_recognizers.core import scanner as core_scanner
 from string_recognizers.core import stackstring
+from string_recognizers.core.delphi import build_ansi_string
 from string_recognizers.core.models import RecognizedString
 from string_recognizers.core.report import MARKER
 from string_recognizers.core.scanner import ScanConfig
@@ -177,6 +181,39 @@ def test_scan_view_limits_and_cancellation():
     inner = adapter.scan_view(noisy, ScanConfig(), adapter.scan_ranges(noisy), max_bytes=1 << 30,
                               cancelled=cancel_inside)
     assert inner.cancelled
+
+
+def test_scan_view_stops_when_the_kept_text_is_too_long(monkeypatch):
+    units, count = 0x1000, 64
+    image = Image(BASE, 0x20000)
+    buffer_at = BASE + 0x18000
+    for number in range(count):  # one UNICODE_STRING per KiB, every one pointing at the same buffer
+        image.put(BASE + 0x400 * number, struct.pack("<HHIQ", 2 * units, 2 * units, 0, buffer_at))
+    image.put(buffer_at, "A".encode("utf-16-le") * units + b"\x00\x00")
+    view = bn.BinaryView(image.bytes(), start=BASE, segments=None)
+    config = ScanConfig(delphi=False, max_string_bytes=0x2000)
+    cap = 50_000  # above what one window's scan collects, below what the windows together keep
+    monkeypatch.setattr(core_scanner, "MAX_SCAN_CHARS", cap)
+    outcome = adapter.scan_view(view, config, adapter.scan_ranges(view), max_bytes=1 << 30, chunk=0x400)
+    assert outcome.capped and not outcome.limited and not outcome.cancelled
+    assert outcome.scanned < outcome.total
+    assert 0 < sum(len(r.value) for r in outcome.results) <= cap + units
+    few = adapter.scan_view(view, ScanConfig(delphi=False, max_string_bytes=0x2000, max_results=2),
+                            adapter.scan_ranges(view), max_bytes=1 << 30, chunk=0x400)
+    assert few.capped and few.scanned < few.total and len(few.results) == 2
+
+
+def test_scan_view_reads_long_windows_in_pieces(monkeypatch):
+    view = make_view()
+    long_text = "a long Delphi literal that crosses window boundaries " * 12
+    blob, _offset = build_ansi_string(long_text, 8)
+    view.write(RDATA + 0x3F0, blob)
+    ranges = adapter.scan_ranges(view)
+    expected = adapter.scan_view(view, ScanConfig(), ranges, max_bytes=1 << 30, chunk=0x100).results
+    assert long_text in [r.value for r in expected] and len(blob) > 0x200
+    monkeypatch.setattr(adapter, "MAX_READ_BYTES", 0x100)  # every read now returns at most 0x100 bytes
+    assert adapter.scan_view(view, ScanConfig(), ranges, max_bytes=1 << 30, chunk=0x100).results == expected
+    assert adapter.scan_view(view, ScanConfig(), ranges, max_bytes=1 << 30).results == expected
 
 
 def test_recognize_at_and_pointer_string():

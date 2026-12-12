@@ -73,6 +73,17 @@ def test_malformed_documents(text):
         load_state(text)
 
 
+def test_newer_documents_are_told_apart_from_corrupt_ones():
+    with pytest.raises(storage.NewerStateError, match="newer"):
+        load_state('{"format": "%s", "version": 2, "results": "a newer layout"}' % FORMAT)
+    for text in ('{"format": "%s", "version": 0}' % FORMAT, '{"format": "%s", "version": true}' % FORMAT,
+                 '{"format": "%s", "version": "2"}' % FORMAT, '{"format": "other", "version": 2}',
+                 '{"format": "%s", "version": 1, "results": [1]}' % FORMAT):
+        with pytest.raises(ParseError) as caught:
+            load_state(text)
+        assert not isinstance(caught.value, storage.NewerStateError), text
+
+
 def test_non_string_and_oversized_documents(monkeypatch):
     with pytest.raises(ParseError):
         load_state(b"{}")  # type: ignore[arg-type]

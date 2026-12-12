@@ -7,7 +7,7 @@ from string_recognizers.core.bstr import build_bstr, parse_bstr, read_bstr
 from string_recognizers.core.errors import ParseError
 
 
-def test_sysallocstring_vectors():
+def test_known_answer_vectors():
     assert parse_bstr(BSTR_HELLO, 0) == "Hello"
     assert parse_bstr(BSTR_CAFE_CHINESE, 0) == "café 中文"
     assert parse_bstr(BSTR_EMPTY, 0) is None  # min_length 1

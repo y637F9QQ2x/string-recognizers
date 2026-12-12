@@ -6,7 +6,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from .encodings import code_unit_size
 from .models import KIND_LABELS, RecognizedString
@@ -31,6 +31,8 @@ __all__ = [
     "format_stack_offset",
     "hex_preview",
     "is_marker_line",
+    "iter_results_csv",
+    "iter_results_json",
     "link",
     "md_escape",
     "merge_comment",
@@ -67,6 +69,8 @@ DETAIL_LABELS = MappingProxyType({
 _HEX_DETAILS = frozenset({"buffer", "proxy", "origin", "langid"})
 _CSV_COLUMNS = ("address", "kind", "label", "start", "end", "data_start", "data_length", "encoding", "text",
                 "details")
+#: Spreadsheet programs evaluate a cell that starts with one of these as a formula (CWE-1236).
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def escape_text(text: str, limit: int = MAX_COMMENT_TEXT) -> str:
@@ -309,26 +313,47 @@ def _csv_field(value: object) -> str:
     return text
 
 
-def results_csv(results: Sequence[RecognizedString]) -> str:
-    """RFC 4180 CSV (CRLF line ends) with one row per result; ``details`` is a JSON object."""
-    rows = [",".join(_CSV_COLUMNS)]
+def _spreadsheet_safe(text: str) -> str:
+    """``text`` with a leading ``'`` when a spreadsheet program would evaluate it as a formula."""
+    return "'" + text if text.startswith(_FORMULA_PREFIXES) else text
+
+
+def iter_results_csv(results: Iterable[RecognizedString]) -> Iterator[str]:
+    """:func:`results_csv` line by line (each with its CRLF), for writing a large export incrementally."""
+    yield ",".join(_CSV_COLUMNS) + "\r\n"
     for r in results:
         details = json.dumps({k: v for k, v in r.details}, ensure_ascii=False, sort_keys=True)
         values = (f"{r.anchor:#x}", r.kind, r.label, f"{r.start:#x}", f"{r.end:#x}", f"{r.data_start:#x}",
-                  r.data_length, r.encoding, r.value, details)
-        rows.append(",".join(_csv_field(v) for v in values))
-    return "\r\n".join(rows) + "\r\n"
+                  r.data_length, r.encoding, _spreadsheet_safe(r.value), details)
+        yield ",".join(_csv_field(v) for v in values) + "\r\n"
 
 
-def results_json(results: Sequence[RecognizedString], info: Sequence[Tuple[str, str]] = ()) -> str:
-    """A JSON document ``{"info": {...}, "results": [...]}`` (UTF-8 text, addresses as integers)."""
+def results_csv(results: Sequence[RecognizedString]) -> str:
+    """RFC 4180 CSV (CRLF line ends) with one row per result; ``details`` is a JSON object.
+
+    The text comes from the analyzed binary: a text that starts with ``=``,
+    ``+``, ``-``, ``@``, a tab or a carriage return gets a leading ``'``, so
+    that spreadsheet programs show it instead of evaluating it as a formula.
+    """
+    return "".join(iter_results_csv(results))
+
+
+def iter_results_json(results: Iterable[RecognizedString],
+                      info: Sequence[Tuple[str, str]] = ()) -> Iterator[str]:
+    """:func:`results_json` in pieces, for writing a large export incrementally."""
     document: Dict[str, Any] = {
         "info": {k: v for k, v in info},
         "results": [{"address": r.anchor, "kind": r.kind, "label": r.label, "start": r.start, "end": r.end,
                      "data_start": r.data_start, "data_length": r.data_length, "encoding": r.encoding,
                      "text": r.value, "details": {k: v for k, v in r.details}} for r in results],
     }
-    return json.dumps(document, ensure_ascii=False, indent=1) + "\n"
+    yield from json.JSONEncoder(ensure_ascii=False, indent=1).iterencode(document)
+    yield "\n"
+
+
+def results_json(results: Sequence[RecognizedString], info: Sequence[Tuple[str, str]] = ()) -> str:
+    """A JSON document ``{"info": {...}, "results": [...]}`` (UTF-8 text, addresses as integers)."""
+    return "".join(iter_results_json(results, info))
 
 
 # --------------------------------------------------------------------------- data variables

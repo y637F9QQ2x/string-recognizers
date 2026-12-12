@@ -1,41 +1,81 @@
 """Known-answer vectors and small builders shared by the tests.
 
-Provenance of the byte vectors:
+Provenance: every byte vector here is synthetic.  It is built below, by
+this file's own small builders (independent of the plugin code under test),
+from the public descriptions of the layouts, with texts chosen for the tests.
+No bytes are taken from any third-party program, library or file.
 
-* ``DELPHI_*``: copied from string literals in Inno Setup uninstallers (written
-  in Delphi) installed on the development machine: ``unins001.exe`` of Git
-  for Windows (x64, PE machine 0x8664) and ``unins000.exe`` of KeePass 2
-  (x86, machine 0x14c).
-* ``BSTR_*``: bytes around the pointers returned by ``SysAllocString`` /
-  ``SysAllocStringByteLen`` (oleaut32.dll, Windows 11, x64 process).
-* ``UNICODE_STRING_*`` / ``ANSI_STRING_*``: structures filled by
-  ``RtlInitUnicodeString`` / ``RtlInitAnsiString`` (ntdll.dll, Windows 11, x64).
+* ``DELPHI_*``: Delphi 2009+ string literals as described in Embarcadero's
+  DocWiki "Internal Data Formats (Delphi)": ``codePage`` (UInt16),
+  ``elemSize`` (UInt16), ``refCnt`` (Int32, -1 for a literal), ``length``
+  (Int32, characters), the characters and one NUL character.  The header is
+  the same for 32- and 64-bit code; the ``_X64`` / ``_X86`` suffix only names
+  the pointer width a test uses the vector with.
+* ``SHORT_*``: ShortStrings (one length byte, then the characters).
+* ``BSTR_*``: the layout of Microsoft's ``BSTR`` documentation (UInt32 byte
+  length, UTF-16LE characters, two-byte NUL).
+* ``UNICODE_STRING_*`` / ``ANSI_STRING_*``: ``Length`` / ``MaximumLength``
+  (USHORT) and the 4 padding bytes of the 64-bit structure, from Microsoft's
+  ``UNICODE_STRING`` / ``STRING`` documentation, with ``MaximumLength`` one
+  character longer than the text (room for the NUL).
 """
 
 from __future__ import annotations
 
-# Delphi UnicodeString literal 'True' (x64): codePage 1200, elemSize 2, refCnt -1, length 4, UTF-16LE, #0#0.
-DELPHI_UNICODE_TRUE_X64 = bytes.fromhex("b004 0200 ffffffff 04000000 5400 7200 7500 6500 0000")
-DELPHI_UNICODE_FALSE_X64 = bytes.fromhex("b004 0200 ffffffff 05000000 4600 6100 6c00 7300 6500 0000")
-# Same layout from the 32-bit build: '+Inf'.
-DELPHI_UNICODE_INF_X86 = bytes.fromhex("b004 0200 ffffffff 04000000 2b00 4900 6e00 6600 0000")
-# Delphi AnsiString literal '[Set]' (x64): codePage 1252, elemSize 1, refCnt -1, length 5, chars, #0.
-DELPHI_ANSI_SET_X64 = bytes.fromhex("e404 0100 ffffffff 05000000 5b53 6574 5d 00")
-DELPHI_ANSI_METHOD_X64 = bytes.fromhex("e404 0100 ffffffff 08000000 5b4d 6574 686f 645d 00")
-# RTTI ShortStrings.
-SHORT_TOBJECT = bytes.fromhex("07 544f626a656374")
-SHORT_SYSTEM = bytes.fromhex("06 53797374656d")
-SHORT_TCOMPONENT = bytes.fromhex("0a 54436f6d706f6e656e74")
+import struct
 
-BSTR_HELLO = bytes.fromhex("0a000000 4800 6500 6c00 6c00 6f00 0000")
-BSTR_EMPTY = bytes.fromhex("00000000 0000")
-BSTR_CAFE_CHINESE = bytes.fromhex("0e000000 6300 6100 6600 e900 2000 2d4e 8765 0000")  # 'café 中文'
-BSTR_ODD_BINARY = bytes.fromhex("03000000 616263 0000")  # SysAllocStringByteLen("abc", 3)
+_UTF16 = 1200  # the Windows code page identifier of UTF-16LE
+
+
+def _delphi_literal(text: str, codepage: int) -> bytes:
+    """A Delphi 2009+ string literal: 12-byte header, the characters, one NUL character."""
+    if codepage == _UTF16:
+        data, elem_size = text.encode("utf-16-le"), 2
+    else:
+        data, elem_size = text.encode(f"cp{codepage}"), 1
+    return struct.pack("<HHiI", codepage, elem_size, -1, len(data) // elem_size) + data + bytes(elem_size)
+
+
+def _short_string(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return bytes([len(raw)]) + raw
+
+
+def _bstr(raw: bytes) -> bytes:
+    return struct.pack("<I", len(raw)) + raw + b"\x00\x00"
+
+
+def _counted_fields(length: int, maximum_length: int) -> bytes:
+    """``Length``, ``MaximumLength`` and the 4 padding bytes of a 64-bit UNICODE_STRING / STRING."""
+    return struct.pack("<HHI", length, maximum_length, 0)
+
+
+# Delphi UnicodeString literal 'True': codePage 1200, elemSize 2, refCnt -1, length 4, UTF-16LE, #0#0.
+DELPHI_UNICODE_TRUE_X64 = _delphi_literal("True", _UTF16)
+DELPHI_UNICODE_FALSE_X64 = _delphi_literal("False", _UTF16)
+DELPHI_UNICODE_INF_X86 = _delphi_literal("+Inf", _UTF16)
+# Delphi AnsiString literal '[Set]': codePage 1252, elemSize 1, refCnt -1, length 5, chars, #0.
+DELPHI_ANSI_SET_X64 = _delphi_literal("[Set]", 1252)
+DELPHI_ANSI_METHOD_X64 = _delphi_literal("[Method]", 1252)
+# ShortStrings as RTTI stores class and unit names.
+SHORT_TOBJECT = _short_string("TObject")
+SHORT_SYSTEM = _short_string("System")
+SHORT_TCOMPONENT = _short_string("TComponent")
+
+BSTR_HELLO = _bstr("Hello".encode("utf-16-le"))
+BSTR_EMPTY = _bstr(b"")
+BSTR_CAFE_CHINESE = _bstr("café 中文".encode("utf-16-le"))
+BSTR_ODD_BINARY = _bstr(b"abc")  # an odd byte length: binary data, not text
 
 UNICODE_STRING_DEVICE_TEXT = "\\Device\\HarddiskVolume1"
-UNICODE_STRING_DEVICE_FIELDS = bytes.fromhex("2e00 3000 00000000")  # Length 46, MaximumLength 48, padding
+UNICODE_STRING_DEVICE_FIELDS = _counted_fields(2 * len(UNICODE_STRING_DEVICE_TEXT),
+                                               2 * len(UNICODE_STRING_DEVICE_TEXT) + 2)  # 46, 48
 ANSI_STRING_TEXT = "NtQueryInformationProcess"
-ANSI_STRING_FIELDS = bytes.fromhex("1900 1a00 00000000")  # Length 25, MaximumLength 26, padding
+ANSI_STRING_FIELDS = _counted_fields(len(ANSI_STRING_TEXT), len(ANSI_STRING_TEXT) + 1)  # 25, 26
+
+# The spelled-out bytes of two vectors, so that a slip in the builders above cannot go unnoticed.
+assert DELPHI_UNICODE_TRUE_X64 == bytes.fromhex("b004 0200 ffffffff 04000000 5400 7200 7500 6500 0000")
+assert DELPHI_ANSI_SET_X64 == bytes.fromhex("e404 0100 ffffffff 05000000 5b53 6574 5d 00")
 
 
 class Image:

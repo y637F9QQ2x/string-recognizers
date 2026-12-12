@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import struct
+import threading
 
 import binaryninja as bn
 import pytest
@@ -15,8 +16,10 @@ from _pe import pe_image, string_table_block, version_resource
 from string_recognizers import bn_adapter as adapter
 from string_recognizers import plugin
 from string_recognizers.core.delphi import build_ansi_string, build_fpc_string
+from string_recognizers.core.errors import ParseError
 from string_recognizers.core.report import MARKER
 from string_recognizers.core.stackstring import encode_bytes
+from string_recognizers.core.storage import State
 from string_recognizers.core.winstructs import build_unicode_string
 
 BASE = 0x400000
@@ -122,7 +125,7 @@ def test_report_only_scan_changes_nothing_but_the_stored_result(settings):
     assert info["Annotated"].startswith("nothing (report only")
     report = bn.REPORTS[-1][2]
     assert "- Annotated: nothing (report only" in report and "binaryninja://?expr=" in report
-    summary = plugin.annotate_last_command(view)
+    summary = plugin.annotate_last_command(view).summary
     assert summary.comments == 3 and view.comments[TEXT + 0x1C].startswith(MARKER)
     assert "Annotated 3 strings of the last scan" in bn.MESSAGES[-1][1]
 
@@ -229,7 +232,7 @@ def test_export_csv_and_json(settings, tmp_path):
     plugin.scan_view_command(view)
     target = tmp_path / "out.csv"
     bn.queue_response("get_save_filename_input", str(target))
-    assert plugin.export_last_command(view) == str(target)
+    assert plugin.export_last_command(view).path == str(target)
     (_name, (_prompt, ext, default)) = bn.PROMPTS[-1]
     assert default == "delphi-strings.csv" and "*.json" in ext
     rows = list(csv.DictReader(io.StringIO(target.read_text(encoding="utf-8"), newline="")))
@@ -261,20 +264,20 @@ def test_clear_choices(settings):
     assert plugin.clear_command(view) is None  # the choice was cancelled
     assert view.comments
     bn.queue_response("get_choice_input", 1)  # keep the data variables
-    summary = plugin.clear_command(view)
+    summary = plugin.clear_command(view).summary
     assert summary.comments == 3 and summary.data_vars == 0 and view.data_vars
     assert "Data variables and structure types were kept." in bn.MESSAGES[-1][1]
     assert view.types and adapter.load_state(view).annotations.types  # kept and still recorded
     plugin.scan_view_command(view)
     view.define_user_data_var(TEXT + 0x4C, bn.Type.array(bn.Type.char(), 2))
     bn.queue_response("get_choice_input", 0)
-    summary = plugin.clear_command(view)
+    summary = plugin.clear_command(view).summary
     assert summary.kept_data_vars == 1 and "you changed since were kept" in bn.MESSAGES[-1][1]
     assert list(view.data_vars) == [TEXT + 0x4C]
     headless = make_view()
     bn.STATE["ui"] = False
     plugin.scan_view_command(headless)
-    assert plugin.clear_command(headless).data_vars == 6 and headless.data_vars == {}
+    assert plugin.clear_command(headless).summary.data_vars == 6 and headless.data_vars == {}
 
 
 # --------------------------------------------------------------------------- one address
@@ -431,7 +434,7 @@ def test_decode_selection_comments_each_string_at_its_address(settings):
     blob = encode_bytes([("not", 0)], b"first\x00\x00\x00second string\x00")
     view.write(DATA + 0x800, blob)
     bn.queue_response("get_form_input", "not")
-    strings = plugin.decode_range_command(view, DATA + 0x800, len(blob))
+    strings = plugin.decode_range_command(view, DATA + 0x800, len(blob)).strings
     assert [(s.offset, s.value) for s in strings] == [(0, "first"), (8, "second string")]
     assert view.comments[DATA + 0x800] == f'{MARKER}decoded (not): "first"'
     assert view.comments[DATA + 0x808] == f'{MARKER}decoded (not): "second string"'
@@ -448,12 +451,12 @@ def test_decode_selection_auto(settings):
     view = make_view()
     blob = encode_bytes([("xor_const", 0x37)], b"http://evil.example/payload.bin\x00")
     view.write(DATA + 0x900, blob)
-    strings = plugin.decode_range_auto_command(view, DATA + 0x900, len(blob))
+    strings = plugin.decode_range_auto_command(view, DATA + 0x900, len(blob)).strings
     assert [s.value for s in strings] == ["http://evil.example/payload.bin"]
     report = bn.REPORTS[-1][2]
     assert "Detected operations: xor\\_const 0x37" in report
     assert view.comments[DATA + 0x900] == f'{MARKER}decoded (xor_const 0x37): "http://evil.example/payload.bin"'
-    assert plugin.decode_range_auto_command(view, TEXT + 0x10, 24) is None  # a plain Delphi literal
+    assert plugin.decode_range_auto_command(view, TEXT + 0x10, 24).strings is None  # a plain Delphi literal
     assert "No single-key operation" in bn.MESSAGES[-1][1]
 
 
@@ -554,5 +557,181 @@ def test_export_adds_a_csv_extension(settings, tmp_path):
     view = make_view()
     plugin.scan_view_command(view)
     bn.queue_response("get_save_filename_input", str(tmp_path / "strings"))
-    assert plugin.export_last_command(view) == str(tmp_path / "strings.csv")
+    assert plugin.export_last_command(view).path == str(tmp_path / "strings.csv")
     assert (tmp_path / "strings.csv").read_text(encoding="utf-8").startswith("address,kind,")
+
+
+# --------------------------------------------------------------------------- background tasks, undo, caches
+
+
+def test_long_commands_run_in_cancellable_background_tasks(settings, tmp_path):
+    bn.STATE["ui"] = True
+    view = make_view()
+    plugin.scan_report_only_command(view)
+    blob = encode_bytes([("xor_const", 0x37)], b"http://evil.example/payload.bin\x00")
+    view.write(DATA + 0x900, blob)
+    bn.queue_response("get_form_input", "xor_const 0x37")
+    tasks = [plugin.decode_range_command(view, DATA + 0x900, len(blob)),
+             plugin.decode_range_auto_command(view, DATA + 0x900, len(blob)), plugin.annotate_last_command(view)]
+    bn.queue_response("get_save_filename_input", str(tmp_path / "out.csv"))
+    tasks.append(plugin.export_last_command(view))
+    bn.queue_response("get_choice_input", 0)
+    tasks.append(plugin.clear_command(view))
+    assert [type(task).__name__ for task in tasks] == ["DecodeTask", "DecodeTask", "AnnotateLastTask", "ExportTask",
+                                                       "ClearTask"]
+    for task in tasks:
+        assert isinstance(task, bn.BackgroundTaskThread) and task.can_cancel and task.finished
+    assert tasks[3].completed and tasks[4].summary.comments >= 3
+
+
+class _CancelledAfterFirstPoll:
+    """Mix-in: the task's ``cancelled`` flag turns true on its second poll."""
+
+    polls = 0
+
+    @property
+    def cancelled(self):
+        self.polls += 1
+        return self.polls > 1
+
+    @cancelled.setter
+    def cancelled(self, value):
+        pass
+
+
+def test_a_cancelled_annotation_leaves_an_index_clear_can_use(settings, monkeypatch):
+    view = make_view()
+    plugin.scan_report_only_command(view)
+    monkeypatch.setattr(adapter, "_CANCEL_POLL", 1)
+
+    class Annotate(_CancelledAfterFirstPoll, plugin.AnnotateLastTask):
+        pass
+
+    task = Annotate(view, plugin._last_scan(view), plugin.Options())
+    task.start()
+    assert task.summary.cancelled and task.summary.comments == 1 and view.data_vars == {}
+    assert list(view.comments) == [TEXT + 0x1C] and "cancelled before every result" in bn.LOG[-1][1]
+    assert adapter.load_state(view).annotations.data == (TEXT + 0x1C,)  # what was done is recorded
+    cleared = plugin.clear_command(view).summary
+    assert cleared.comments == 1 and not cleared.cancelled and view.comments == {}
+
+
+def test_a_cancelled_cleanup_keeps_the_rest_recorded(settings, monkeypatch):
+    view = make_view()
+    plugin.scan_view_command(view)
+    assert len(view.comments) == 3 and view.data_vars
+    monkeypatch.setattr(adapter, "_CANCEL_POLL", 1)
+
+    class Clear(_CancelledAfterFirstPoll, plugin.ClearTask):
+        pass
+
+    task = Clear(view, True)
+    task.start()
+    assert task.summary.cancelled and task.summary.comments == 1 and len(view.comments) == 2
+    assert "still recorded" in bn.LOG[-1][1]
+    index = adapter.load_state(view).annotations
+    assert len(index.data) == 2 and index.data_vars and index.types
+    monkeypatch.undo()
+    cleared = plugin.clear_command(view).summary
+    assert cleared.comments == 2 and view.comments == {} and view.data_vars == {}
+
+
+def test_scan_and_annotate_are_one_undo_step_each(settings):
+    view = make_view()
+    before = view.undo_groups
+    plugin.scan_view_command(view)
+    assert view.undo_groups == before + 1
+    settings.set_integer(key("minLength"), 5)  # the second scan no longer reports "True": its line is stale
+    plugin.scan_view_command(view)
+    assert "1 comments of the previous scan removed" in dict(adapter.load_state(view).info)["Annotated"]
+    assert view.undo_groups == before + 2
+    plugin.annotate_last_command(view)
+    assert view.undo_groups == before + 3
+
+
+def test_detection_for_one_view_does_not_block_another(settings, monkeypatch):
+    first = make_view(filename="C:/samples/first.exe")
+    other = make_view(filename="C:/samples/other.exe")
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def detect(bv):
+        calls.append(bv)
+        if bv is first:
+            started.set()
+            release.wait(30)
+        return 1251
+
+    monkeypatch.setattr(adapter, "detect_ansi_codepage", detect)
+    results = {}
+    slow = threading.Thread(target=lambda: results.setdefault("slow", plugin._hlil_config(first)))
+    same = threading.Thread(target=lambda: results.setdefault("same", plugin.Options().ansi_codepage_for(first)))
+    fast = threading.Thread(target=lambda: results.setdefault("fast", plugin._hlil_config(other)))
+    try:
+        slow.start()
+        assert started.wait(30)
+        same.start()
+        fast.start()
+        fast.join(30)
+        assert not fast.is_alive() and results["fast"].ansi_encoding == "cp1251"  # did not wait for the first
+        assert "slow" not in results and "same" not in results
+    finally:
+        release.set()
+        for thread in (slow, same, fast):
+            thread.join(30)
+    assert results["slow"].ansi_encoding == "cp1251" and results["same"] == 1251
+    assert calls.count(first) == 1 and calls.count(other) == 1  # one detection per view
+
+
+def test_only_a_few_views_keep_their_full_results_in_memory(settings, tmp_path):
+    bn.STATE["ui"] = True
+    views = [make_view(filename=f"C:/samples/v{number}.exe") for number in range(5)]
+    for view in views:
+        plugin.scan_report_only_command(view)
+    assert len(plugin._LAST_SCANS) <= plugin.MAX_CACHED_SCANS == 4
+    bn.queue_response("get_save_filename_input", str(tmp_path / "first.csv"))
+    plugin.export_last_command(views[0])
+    assert "from the database" in bn.MESSAGES[-1][1]  # evicted: the stored copy is used
+    bn.queue_response("get_save_filename_input", str(tmp_path / "last.csv"))
+    plugin.export_last_command(views[-1])
+    assert "from the database" not in bn.MESSAGES[-1][1]
+    for number in range(plugin.MAX_CACHED_VIEWS + 8):
+        plugin._hlil_config(make_view(filename=f"C:/samples/h{number}.exe"))
+    assert len(plugin._HLIL_CACHE) <= plugin.MAX_CACHED_VIEWS and len(plugin._DETECTED) <= plugin.MAX_CACHED_VIEWS
+
+
+def test_a_newer_stored_state_is_left_alone(settings):
+    bn.STATE["ui"] = True
+    view = make_view()
+    newer = json.dumps({"format": "string-recognizers/state", "version": 2, "results": "a newer layout"})
+    view.store_metadata(adapter.STATE_KEY, newer)
+    assert adapter.stored_state_is_newer(view) and adapter.load_state(view) == State()
+    task = plugin.scan_report_only_command(view)
+    assert len(task.results) == 3 and bn.REPORTS  # the report is still shown
+    assert "newer version" in bn.MESSAGES[-1][1] and "not stored" in bn.MESSAGES[-1][1]
+    assert plugin.annotate_last_command(view).summary is None and view.comments == {}
+    bn.queue_response("get_choice_input", 0)
+    assert plugin.clear_command(view).summary is None
+    annotating = plugin.scan_view_command(view)
+    assert annotating.summary is None and view.comments == {} and view.data_vars == {}
+    with pytest.raises(ParseError):
+        adapter.save_state(view, State())
+    bn.STATE["ui"] = False
+    plugin.recognize_at_command(view, TEXT + 0x1C)  # annotates, but leaves the stored index alone
+    assert view.comments[TEXT + 0x1C].startswith(MARKER)
+    assert any(adapter.NEWER_STATE_TEXT in entry[1] for entry in bn.LOG)
+    assert view.query_metadata(adapter.STATE_KEY) == newer
+
+
+def test_windows_paths_give_the_file_name_on_every_os(settings):
+    bn.STATE["ui"] = True
+    view = make_view(filename="C:\\samples\\a.exe")
+    plugin.scan_report_only_command(view)
+    assert bn.REPORTS[-1][1] == "String Recognizers: a.exe"
+    assert dict(adapter.load_state(view).info)["View"] == "a.exe"
+    bn.queue_response("get_save_filename_input", None)
+    assert plugin.export_last_command(view) is None
+    (_name, (_prompt, _ext, default)) = bn.PROMPTS[-1]
+    assert default == "a-strings.csv"
+    assert plugin._view_name(make_view(filename="/tmp/samples/b.bin")) == "b.bin"
+    assert plugin._view_name(make_view(filename="")) == "view"

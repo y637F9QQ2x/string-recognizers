@@ -3,9 +3,12 @@
 Everything is read through a :class:`~.reader.Memory` at the image base, the
 way a loader maps the file (the headers at the image base, every section at
 ``base + RVA``).  The image is untrusted: every read is bounds-checked, the
-directory walk is limited in depth, entry count and data size, revisited
-directories are skipped, and every malformed structure raises
-:class:`ParseError` (the public helpers return empty results instead).
+directory walk is limited in depth, entry count, total entries examined,
+name bytes read and data size, revisited directories are skipped, a
+malformed entry is skipped without losing the rest of the tree, and every
+malformed structure raises :class:`ParseError` (the public helpers return
+empty results instead).  The version resource search and the string table
+reader cap the work they do per image as well.
 
 References: Microsoft "PE Format" (``IMAGE_RESOURCE_DIRECTORY``,
 ``IMAGE_RESOURCE_DATA_ENTRY``), "STRINGTABLE resource" (16 strings per
@@ -16,7 +19,7 @@ block, each a 16-bit count of UTF-16 code units followed by the units) and
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from .codepage import choose_ansi_codepage
 from .errors import ParseError
@@ -45,8 +48,20 @@ MAX_RESOURCES = 20_000
 #: Resource data larger than this is not read.
 MAX_RESOURCE_BYTES = 1 << 20
 _MAX_ENTRIES_PER_DIRECTORY = 4096
+#: Directories plus directory entries one walk examines (overlapping directories cannot multiply the work).
+_MAX_WALK_ENTRIES = 4 * MAX_RESOURCES
+#: Distinct resource name bytes one walk reads.
+_MAX_NAME_BYTES = 4 << 20
 _MAX_HEADER_OFFSET = 0x10000
 _TRANSLATION_KEY = "Translation\x00".encode("utf-16-le")
+#: ``RT_VERSION`` leaves :func:`version_translations` examines.
+_MAX_VERSION_RESOURCES = 16
+#: ``Translation`` key matches examined per version resource.
+_MAX_TRANSLATION_KEYS = 64
+#: ``(langid, codepage)`` pairs :func:`version_translations` returns at most.
+_MAX_TRANSLATIONS = 256
+#: Bytes of string table data :func:`string_table_strings` reads per image.
+_MAX_STRING_TABLE_BYTES = 16 << 20
 
 
 @dataclass(frozen=True)
@@ -109,44 +124,62 @@ def is_pe_image(memory: Memory, base: int) -> bool:
     return True
 
 
-def _name(memory: Memory, root: int, offset: int) -> str:
-    length = _u16(_read(memory, root + offset, 2, "resource name length"), 0)
-    raw = _read(memory, root + offset + 2, 2 * length, "resource name")
-    return raw.decode("utf-16-le", "replace")
-
-
 class _Full(Exception):
-    """Raised inside the walk once :data:`MAX_RESOURCES` leaves were collected."""
+    """Raised inside the walk once :data:`MAX_RESOURCES` leaves were collected or a work budget is spent."""
 
 
 def _walk(memory: Memory, root: int) -> List[ResourceEntry]:
+    """The leaves of the tree at ``root``; a malformed entry is skipped, a malformed root raises ParseError."""
     found: List[ResourceEntry] = []
     seen: Set[int] = set()
+    names: Dict[int, str] = {}
+    examined = 0
+    name_bytes = 0
+
+    def name(offset: int) -> str:
+        nonlocal name_bytes
+        cached = names.get(offset)
+        if cached is not None:
+            return cached
+        length = _u16(_read(memory, root + offset, 2, "resource name length"), 0)
+        name_bytes += 2 * length
+        if name_bytes > _MAX_NAME_BYTES:
+            raise _Full
+        text = _read(memory, root + offset + 2, 2 * length, "resource name").decode("utf-16-le", "replace")
+        names[offset] = text
+        return text
 
     def directory(offset: int, depth: int, path: Tuple[object, ...]) -> None:
+        nonlocal examined
         if offset in seen:
-            raise ParseError(f"resource directory at {offset:#x} is visited twice")
+            return  # a directory reached twice (shared or looped) is walked once
         seen.add(offset)
         head = _read(memory, root + offset, 16, "resource directory")
         count = _u16(head, 12) + _u16(head, 14)
         if count > _MAX_ENTRIES_PER_DIRECTORY:
             raise ParseError(f"resource directory with {count} entries")
+        examined += 1 + count
+        if examined > _MAX_WALK_ENTRIES:
+            raise _Full
         entries = _read(memory, root + offset + 16, 8 * count, "resource directory entries")
         for index in range(count):
-            name_field = _u32(entries, 8 * index)
-            target = _u32(entries, 8 * index + 4)
-            key: object = _name(memory, root, name_field & 0x7FFFFFFF) if name_field & 0x80000000 else name_field
-            if target & 0x80000000:
-                if depth >= 2:
-                    raise ParseError("resource tree deeper than type / name / language")
-                directory(target & 0x7FFFFFFF, depth + 1, path + (key,))
-                continue
-            if depth != 2:
-                continue  # data outside the language level: not a standard resource
-            data = _read(memory, root + target, 16, "resource data entry")
-            language = key if isinstance(key, int) else 0
-            found.append(ResourceEntry(path[0], path[1], language & 0xFFFF, _u32(data, 0), _u32(data, 4),
-                                       _u32(data, 8)))
+            try:
+                name_field = _u32(entries, 8 * index)
+                target = _u32(entries, 8 * index + 4)
+                if target & 0x80000000:
+                    if depth >= 2:
+                        raise ParseError("resource tree deeper than type / name / language")
+                    key: object = name(name_field & 0x7FFFFFFF) if name_field & 0x80000000 else name_field
+                    directory(target & 0x7FFFFFFF, depth + 1, path + (key,))
+                    continue
+                if depth != 2:
+                    continue  # data outside the language level: not a standard resource
+                data = _read(memory, root + target, 16, "resource data entry")
+                language = 0 if name_field & 0x80000000 else name_field
+                found.append(ResourceEntry(path[0], path[1], language & 0xFFFF, _u32(data, 0), _u32(data, 4),
+                                           _u32(data, 8)))
+            except ParseError:
+                continue  # this entry (or the subdirectory it points at) is malformed: skip it
             if len(found) >= MAX_RESOURCES:
                 raise _Full
 
@@ -180,22 +213,37 @@ def _resource_data(memory: Memory, base: int, entry: ResourceEntry) -> Optional[
 
 def version_translations(memory: Memory, base: int,
                          resources: Optional[List[ResourceEntry]] = None) -> List[Tuple[int, int]]:
-    """``(langid, codepage)`` pairs of the version resource's ``VarFileInfo\\Translation`` value."""
+    """``(langid, codepage)`` pairs of the version resource's ``VarFileInfo\\Translation`` value.
+
+    At most :data:`_MAX_VERSION_RESOURCES` version resources and
+    :data:`_MAX_TRANSLATION_KEYS` ``Translation`` keys per resource are
+    examined, and at most :data:`_MAX_TRANSLATIONS` pairs are returned.
+    """
     entries = read_resources(memory, base) if resources is None else resources
     pairs: List[Tuple[int, int]] = []
+    examined = 0
     for entry in entries:
         if entry.type != RT_VERSION:
             continue
+        examined += 1
+        if examined > _MAX_VERSION_RESOURCES:
+            break
         data = _resource_data(memory, base, entry)
         if data is None:
             continue
         key = data.find(_TRANSLATION_KEY)
-        while key >= 6 and key % 2 == 0:
-            value_length = _u16(data, key - 4)  # Var.wValueLength, in bytes
-            value = (key + len(_TRANSLATION_KEY) + 3) & ~3
-            for at in range(value, min(value + value_length, len(data)) - 3, 4):
-                pairs.append((_u16(data, at), _u16(data, at + 2)))
-            key = data.find(_TRANSLATION_KEY, key + 2)
+        for _ in range(_MAX_TRANSLATION_KEYS):
+            if key < 0:
+                break
+            if key >= 6 and key % 2 == 0:  # a misaligned or too-early match is not a Var key: look further
+                value_length = min(_u16(data, key - 4),  # Var.wValueLength, in bytes
+                                   4 * (_MAX_TRANSLATIONS - len(pairs)))
+                value = (key + len(_TRANSLATION_KEY) + 3) & ~3
+                for at in range(value, min(value + value_length, len(data)) - 3, 4):
+                    pairs.append((_u16(data, at), _u16(data, at + 2)))
+                if len(pairs) >= _MAX_TRANSLATIONS:
+                    return pairs
+            key = data.find(_TRANSLATION_KEY, key + 1)
     return pairs
 
 
@@ -214,16 +262,26 @@ def string_table_strings(memory: Memory, base: int, *, min_length: int = 1,
     """Every plausible string of the image's ``RT_STRING`` tables as a ``u16-prefixed`` result.
 
     Each table block holds 16 strings; string ``i`` of block ``n`` has the
-    ID ``(n - 1) * 16 + i``, recorded with the block's language.
+    ID ``(n - 1) * 16 + i``, recorded with the block's language.  A block
+    that several leaves share is read once (for the first of them), and the
+    reading stops after :data:`_MAX_STRING_TABLE_BYTES` bytes of table data.
     """
     entries = read_resources(memory, base) if resources is None else resources
     found: List[RecognizedString] = []
+    read: Set[Tuple[int, int]] = set()
+    total = 0
     for entry in entries:
         if entry.type != RT_STRING or not isinstance(entry.name, int) or not 1 <= entry.name <= 4096:
             continue
+        if (entry.rva, entry.size) in read:
+            continue  # the same block again: its strings were already reported
+        read.add((entry.rva, entry.size))
         data = _resource_data(memory, base, entry)
         if data is None:
             continue
+        total += len(data)
+        if total > _MAX_STRING_TABLE_BYTES:
+            break
         pos = 0
         for index in range(16):
             if pos + 2 > len(data):

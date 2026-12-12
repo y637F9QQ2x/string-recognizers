@@ -17,7 +17,9 @@ left out and counted in ``omitted``.
 
 The document is untrusted on load (a database can be edited or corrupted):
 every field is type- and range-checked, sizes are capped, and any problem
-raises :class:`ParseError`.
+raises :class:`ParseError`; a document of a newer format version raises
+:class:`NewerStateError` (a ``ParseError``), so that callers can leave it
+untouched instead of overwriting it.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ __all__ = [
     "OMITTED_UNKNOWN",
     "VERSION",
     "AnnotationIndex",
+    "NewerStateError",
     "State",
     "annotation_chars",
     "dump_state",
@@ -70,6 +73,10 @@ _MAX_SHORT_TEXT = 256
 _MAX_LENGTH = 1 << 32
 #: Room :func:`dump_state` keeps for the ``truncated`` flag and the ``omitted`` count, which depend on the cut.
 _FLAG_SLACK = 32
+
+
+class NewerStateError(ParseError):
+    """The document was written by a newer version of the plugin (a format version above :data:`VERSION`)."""
 
 
 def _dumps(value: Any) -> str:
@@ -410,8 +417,11 @@ def load_state(text: Any) -> State:
         raise _fail("the document must be an object")
     if document.get("format") != FORMAT:
         raise _fail("unknown document format")
-    if document.get("version") != VERSION or isinstance(document.get("version"), bool):
-        raise _fail(f"unsupported version {document.get('version')!r}")
+    version = document.get("version")
+    if isinstance(version, int) and not isinstance(version, bool) and version > VERSION:
+        raise NewerStateError(f"stored state: format version {version} is newer than this plugin's {VERSION}")
+    if version != VERSION or isinstance(version, bool):
+        raise _fail(f"unsupported version {version!r}")
     truncated = _bool(document.get("truncated", False), "truncated")
     info = []
     for item in _list(document.get("info", []), "info", _MAX_INFO):

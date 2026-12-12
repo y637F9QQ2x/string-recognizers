@@ -1,11 +1,13 @@
 """PE resource parsing (string tables, version translations) and code page selection."""
 
+import dataclasses
 import random
 import struct
+import time
 
 import pytest
 
-from _pe import pe_image, resource_section, string_table_block, version_resource
+from _pe import RESOURCE_RVA, pe_image, resource_section, string_table_block, version_resource
 from string_recognizers.core import pe
 from string_recognizers.core.codepage import (ANSI_CODEPAGES, ansi_codepage_for_langid, choose_ansi_codepage,
                                               oem_codepage_for_ansi)
@@ -193,3 +195,170 @@ def test_random_images_never_raise():
 def test_resource_section_builder_round_trip():
     section = resource_section([(6, 1, 0x0409, b"abcd", 0)])
     assert section[12:16] == b"\x00\x00\x01\x00"  # no named entries, one ID entry
+
+
+# --------------------------------------------------------------------------- crafted trees: bounded work
+
+ALGORITHMIC_GUARD = 30.0  # seconds; only catches runaway work, not a benchmark
+TRANSLATION_KEY = "Translation\x00".encode("utf-16-le")
+
+
+def raw_resource_image(section):
+    """A PE image whose resource directory is exactly ``section`` (hand-built, possibly hostile)."""
+    image = pe_image([(6, 1, 0x0409, b"x", 0)], size=RESOURCE_RVA + len(section) + 0x100,
+                     directory_size=len(section))
+    image[RESOURCE_RVA:] = bytes(section) + bytes(len(image) - RESOURCE_RVA - len(section))
+    return image
+
+
+def directory(entries, named=0):
+    """IMAGE_RESOURCE_DIRECTORY with ``named`` named entries first, then ID entries: (name field, target)."""
+    out = struct.pack("<IIHHHH", 0, 0, 0, 0, named, len(entries) - named)
+    return out + b"".join(struct.pack("<II", name_field, target) for name_field, target in entries)
+
+
+def counting_reads(monkeypatch):
+    calls = []
+    real = pe._read
+
+    def counted(memory_, address, length, what):
+        calls.append(what)
+        return real(memory_, address, length, what)
+
+    monkeypatch.setattr(pe, "_read", counted)
+    return calls
+
+
+def test_overlapping_directories_and_a_huge_name_are_bounded(monkeypatch):
+    entries = 4096
+    units = 6200
+    first = 16 + 8 * entries  # where the block of overlapping directories starts
+    name_at = first + 8 * units
+    unit = struct.pack("<II", 0x80000000 | name_at, 0x800)  # read as a header: 2048 entries; as an entry: named
+    section = (directory([(0x80000000 | name_at, 0x80000000 | (first + 8 * i)) for i in range(entries)],
+                         named=entries)
+               + unit * units + struct.pack("<H", 0xFFFF) + "A".encode("utf-16-le") * 0xFFFF)
+    image = raw_resource_image(section)
+    calls = counting_reads(monkeypatch)
+    started = time.monotonic()
+    assert pe.read_resources(memory(image), BASE) == []
+    assert time.monotonic() - started < ALGORITHMIC_GUARD
+    assert len(calls) <= pe._MAX_WALK_ENTRIES + 16
+    assert calls.count("resource name") == 1  # the shared name is read once, entries that are no path never
+
+
+def test_a_shared_directory_keeps_the_first_path():
+    block = string_table_block(["text"])
+    section = (directory([(6, 0x80000000 | 0x20), (16, 0x80000000 | 0x20)])  # both types share one directory
+               + directory([(1, 0x80000000 | 0x38)]) + directory([(0x0409, 0x50)])
+               + struct.pack("<IIII", RESOURCE_RVA + 0x60, len(block), 0, 0) + block)
+    mem = memory(raw_resource_image(section))
+    assert pe.read_resources(mem, BASE) == [pe.ResourceEntry(6, 1, 0x0409, RESOURCE_RVA + 0x60, len(block), 0)]
+    assert [s.value for s in pe.string_table_strings(mem, BASE)] == ["text"]
+
+
+def test_an_unreadable_data_entry_drops_only_its_leaf():
+    image = pe_image([(6, n, 0x0409, string_table_block([f"s{n}"]), 0) for n in (1, 2, 3)])
+    victim = pe.read_resources(memory(image), BASE)[1]
+    entry_at = next(i for i in range(RESOURCE_RVA, RESOURCE_RVA + 0x200, 4)
+                    if struct.unpack_from("<II", image, i) == (victim.rva, victim.size))
+    reference = next(i for i in range(RESOURCE_RVA, entry_at, 4)
+                     if struct.unpack_from("<II", image, i) == (0x0409, entry_at - RESOURCE_RVA))
+    struct.pack_into("<I", image, reference + 4, 0x7FFFFFF0)  # the data entry now lies far outside the image
+    assert [r.name for r in pe.read_resources(memory(image), BASE)] == [1, 3]
+    assert [s.value for s in pe.string_table_strings(memory(image), BASE)] == ["s1", "s3"]
+
+
+def test_a_name_shared_by_many_entries_is_read_once(monkeypatch):
+    count = 64
+    root_size = 16 + 8 * count
+    name_dir, lang_dir, entry, data = root_size, root_size + 24, root_size + 48, root_size + 64
+    name_at = data + 4
+    section = (directory([(0x80000000 | name_at, 0x80000000 | name_dir)] * count, named=count)
+               + directory([(1, 0x80000000 | lang_dir)]) + directory([(0x0409, entry)])
+               + struct.pack("<IIII", RESOURCE_RVA + data, 4, 1252, 0) + b"data"
+               + struct.pack("<H", 6) + "MYTYPE".encode("utf-16-le"))
+    calls = counting_reads(monkeypatch)
+    assert pe.read_resources(memory(raw_resource_image(section)), BASE) == [
+        pe.ResourceEntry("MYTYPE", 1, 0x0409, RESOURCE_RVA + data, 4, 1252)]
+    assert calls.count("resource name") == 1 and calls.count("resource name length") == 1
+
+
+def test_name_bytes_are_budgeted(monkeypatch):
+    image = pe_image([("MYTYPE", "NAME", 0x0408, b"data", 1253), (6, 1, 0x0409, string_table_block(["no"]), 0)])
+    assert len(pe.read_resources(memory(image), BASE)) == 2
+    monkeypatch.setattr(pe, "_MAX_NAME_BYTES", 4)  # the first name already needs 12 bytes
+    assert pe.read_resources(memory(image), BASE) == []  # the walk stops, keeping what it had (nothing yet)
+
+
+def test_only_the_first_version_resources_are_examined():
+    image = pe_image([(16, 1, 0x0419, version_resource([(0x0419, 1251)]), 0),
+                      (6, 1, 0x0409, string_table_block(["no key here"]), 0)])
+    good = next(r for r in pe.read_resources(memory(image), BASE) if r.type == 16)
+    other = next(r for r in pe.read_resources(memory(image), BASE) if r.type == 6)
+    bad = dataclasses.replace(other, type=16)  # a version resource without a Translation value
+    mem = memory(image)
+    assert pe.version_translations(mem, BASE, [bad] * (pe._MAX_VERSION_RESOURCES - 1) + [good]) == [(0x0419, 1251)]
+    assert pe.version_translations(mem, BASE, [bad] * pe._MAX_VERSION_RESOURCES + [good]) == []
+
+
+def _translation_attack(size=64 * 1024):
+    unit = b"\x00\x00\xff\xff\x00\x00" + TRANSLATION_KEY + b"\x00\x00"  # wValueLength 0xFFFF, key, padding
+    return (unit * (size // len(unit) + 1))[:size]
+
+
+def test_version_translations_are_capped():
+    block = _translation_attack()
+    image = pe_image([(6, 1, 0x0409, b"x", 0)], size=RESOURCE_RVA + 0x400 + len(block))
+    image[RESOURCE_RVA + 0x400:] = block
+    leaf = pe.ResourceEntry(16, 1, 0x0409, RESOURCE_RVA + 0x400, len(block), 0)
+    started = time.monotonic()
+    pairs = pe.version_translations(memory(image), BASE, [leaf] * 64)
+    assert 0 < len(pairs) <= pe._MAX_TRANSLATIONS
+    assert time.monotonic() - started < ALGORITHMIC_GUARD
+
+
+def test_code_page_detection_over_a_hostile_version_resource_is_bounded():
+    block = _translation_attack()
+    leaves = 64
+    lang_dir = 48
+    entry = lang_dir + 16 + 8 * leaves
+    data = entry + 16
+    section = (directory([(16, 0x80000000 | 24)]) + directory([(1, 0x80000000 | lang_dir)])
+               + directory([(0x0409, entry)] * leaves)  # 64 language leaves share one data entry
+               + struct.pack("<IIII", RESOURCE_RVA + data, len(block), 0, 0) + block)
+    mem = memory(raw_resource_image(section))
+    assert len(pe.read_resources(mem, BASE)) == leaves
+    started = time.monotonic()
+    assert len(pe.version_translations(mem, BASE)) <= pe._MAX_TRANSLATIONS
+    assert pe.detect_ansi_codepage(mem, BASE) in ANSI_CODEPAGES | {None}
+    assert time.monotonic() - started < ALGORITHMIC_GUARD
+
+
+@pytest.mark.parametrize("decoy", [
+    b"\x00" + TRANSLATION_KEY + b"\x00\x00\x00",  # a misaligned (odd-offset) match first
+    TRANSLATION_KEY + b"\x00\x00\x00\x00",  # a match too early to have a Var header in front of it
+])
+def test_a_decoy_translation_key_does_not_hide_the_real_one(decoy):
+    assert len(decoy) % 4 == 0  # keeps the real VS_VERSIONINFO 4-byte aligned
+    image = pe_image([(16, 1, 0x0419, decoy + version_resource([(0x0419, 1251)]), 0)])
+    assert pe.version_translations(memory(image), BASE) == [(0x0419, 1251)]
+    assert pe.detect_ansi_codepage(memory(image), BASE) == 1251
+
+
+def test_string_table_leaves_sharing_one_block_are_read_once():
+    texts = [f"Resource string number {i}: " + "lorem ipsum dolor sit amet " * 100 for i in range(8)]
+    block = string_table_block(texts)
+    image = pe_image([(6, 1, 0x0409, block, 0)], size=RESOURCE_RVA + 0x400 + len(block))
+    [leaf] = pe.read_resources(memory(image), BASE)
+    shared = [dataclasses.replace(leaf, name=n) for n in range(1, 65)]
+    strings = pe.string_table_strings(memory(image), BASE, resources=shared)
+    assert [s.value for s in strings] == texts and {s.detail("string_id") for s in strings} == set(range(8))
+
+
+def test_string_table_reading_stops_at_the_byte_cap(monkeypatch):
+    image = pe_image([(6, n, 0x0409, string_table_block([f"string {n}"]), 0) for n in range(1, 6)])
+    assert [s.value for s in pe.string_table_strings(memory(image), BASE)] == [f"string {n}" for n in range(1, 6)]
+    size = pe.read_resources(memory(image), BASE)[0].size
+    monkeypatch.setattr(pe, "_MAX_STRING_TABLE_BYTES", 2 * size)
+    assert [s.value for s in pe.string_table_strings(memory(image), BASE)] == ["string 1", "string 2"]

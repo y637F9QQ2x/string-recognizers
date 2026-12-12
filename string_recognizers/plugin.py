@@ -7,9 +7,10 @@ import json
 import threading
 import time
 import traceback
+from collections import OrderedDict
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 import binaryninja as bn
 
@@ -18,8 +19,8 @@ from .core.codepage import oem_codepage_for_ansi
 from .core.encodings import codepage_encoding
 from .core.errors import ParseError
 from .core.models import RecognizedString
-from .core.report import (auto_decoded_markdown, decoded_markdown, escape_text, format_size, md_escape,
-                          recognition_markdown, results_csv, results_json, results_markdown, results_plaintext,
+from .core.report import (auto_decoded_markdown, decoded_markdown, escape_text, format_size, iter_results_csv,
+                          iter_results_json, md_escape, recognition_markdown, results_markdown, results_plaintext,
                           stack_markdown)
 from .core.scanner import ScanConfig, resolve_overlaps
 from .core.stackstring import (DecodedString, Op, StackString, decode_bytes, extract_strings, format_opcodes,
@@ -33,6 +34,10 @@ __all__ = [
     "SETTINGS",
     "SETTINGS_GROUP",
     "AllStackStringsTask",
+    "AnnotateLastTask",
+    "ClearTask",
+    "DecodeTask",
+    "ExportTask",
     "Options",
     "ScanTask",
     "StackStringsTask",
@@ -71,15 +76,43 @@ _OPS_PROMPT = "Operations"
 #: The decompiler recognizer re-reads the settings of a view at most this often (seconds).
 HLIL_CONFIG_TTL = 2.0
 
+#: Export and annotation tasks poll for cancellation every this many items.
+_TASK_POLL = 256
+#: Views whose full last-scan results are kept in memory; older ones fall back to the stored copy.
+MAX_CACHED_SCANS = 4
+#: Views whose detections and decompiler settings are cached.
+MAX_CACHED_VIEWS = 64
+
 _REGISTERED = False
 _RECOGNIZER: Any = None  # keeps the registered decompiler recognizer (and its callbacks) alive
 _LOCK = threading.RLock()
 _RUNNING_SCANS: Dict[Tuple[Any, ...], "ScanTask"] = {}
-#: Full (untruncated) results of the last scan per view in this session, with its report context.
-_LAST_SCANS: Dict[Tuple[Any, ...], Tuple[Tuple[RecognizedString, ...], Tuple[Tuple[str, str], ...]]] = {}
-#: Per-view detections (ANSI code page, Free Pascal) that do not change while a view is open.
-_DETECTED: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-_HLIL_CACHE: Dict[Tuple[Any, ...], Tuple[float, ScanConfig]] = {}
+#: Full (untruncated) results of the last scan per view in this session, with its report context (LRU order).
+_LAST_SCANS: "OrderedDict[Tuple[Any, ...], Tuple[Tuple[RecognizedString, ...], Tuple[Tuple[str, str], ...]]]" = \
+    OrderedDict()
+
+
+class _Detection:
+    """One per-view detection: the thread that created it computes ``value``; others wait for ``done``."""
+
+    __slots__ = ("done", "value")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.value: Any = None
+
+
+#: Per-view detections (ANSI code page, Free Pascal) that do not change while a view is open (LRU order).
+_DETECTED: "OrderedDict[Tuple[Any, ...], Dict[str, _Detection]]" = OrderedDict()
+_HLIL_CACHE: "OrderedDict[Tuple[Any, ...], Tuple[float, ScanConfig]]" = OrderedDict()
+
+
+def _touch(cache: "OrderedDict[Any, Any]", key: Any, limit: int) -> None:
+    """Mark ``key`` as used last and drop the least recently used entries above ``limit`` (call with _LOCK)."""
+    if key in cache:
+        cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
 
 _NOT_PROJECT_OR_RESOURCE = ["SettingsProjectScope", "SettingsResourceScope"]
 SETTINGS: Tuple[Tuple[str, dict], ...] = (
@@ -276,12 +309,35 @@ def _choice(value: Any, choices: Sequence[str], default: str) -> str:
 
 
 def _detected(bv: Any, what: str, compute: Callable[[], Any]) -> Any:
+    """``compute()`` once per view and ``what``.
+
+    The global lock only guards the cache: the detection itself runs
+    outside it, so a slow detection for one view never blocks the others;
+    callers for the same view wait for that view's result.
+    """
     key = adapter.view_key(bv)
     with _LOCK:
-        cached = _DETECTED.setdefault(key, {})
-        if what not in cached:
-            cached[what] = compute()
-        return cached[what]
+        entries = _DETECTED.get(key)
+        if entries is None:
+            entries = _DETECTED[key] = {}
+        _touch(_DETECTED, key, MAX_CACHED_VIEWS)
+        entry = entries.get(what)
+        owner = entry is None
+        if entry is None:
+            entry = entries[what] = _Detection()
+    if not owner:
+        entry.done.wait()
+        return entry.value
+    try:
+        entry.value = compute()
+    except BaseException:
+        with _LOCK:
+            if entries.get(what) is entry:
+                del entries[what]  # not cached: the next caller tries again
+        raise
+    finally:
+        entry.done.set()
+    return entry.value
 
 
 def _is_windows(bv: Any) -> bool:
@@ -428,7 +484,9 @@ class Options:
 
 
 def _view_name(bv: Any) -> str:
-    return Path(str(getattr(getattr(bv, "file", None), "filename", "") or "view")).name
+    """The file name of the view (without directories, Windows or POSIX ones, on every OS)."""
+    path = str(getattr(getattr(bv, "file", None), "filename", "") or "view")
+    return path.replace("\\", "/").rsplit("/", 1)[-1] or "view"
 
 
 def _notify(text: str, error: bool = False) -> None:
@@ -459,24 +517,31 @@ def _summary_text(summary: adapter.ApplySummary, stale: int = 0, partial: bool =
     return text
 
 
-def _apply_scan(bv: Any, results: Sequence[RecognizedString], options: Options,
-                partial: bool = False) -> Tuple[str, adapter.ApplySummary]:
+def _apply_scan(bv: Any, results: Sequence[RecognizedString], options: Options, partial: bool = False,
+                cancelled: Optional[Callable[[], bool]] = None) -> Tuple[str, adapter.ApplySummary]:
     """Annotate scan results (dropping the previous scan's stale comment lines first); returns the summary text.
 
-    ``partial``: ``results`` are only part of the scan (loaded from a
-    database that could not hold them all), so the previous scan's lines at
-    the other addresses cannot be told apart from valid ones: none are
-    removed, and their addresses stay recorded for the next full scan.
+    Both steps form one undo step.  ``partial``: ``results`` are only part
+    of the scan (loaded from a database that could not hold them all), so
+    the previous scan's lines at the other addresses cannot be told apart
+    from valid ones: none are removed, and their addresses stay recorded for
+    the next full scan.  ``cancelled`` is polled while annotating; a
+    cancelled run records what it did and keeps the previous scan's
+    addresses recorded as well.
     """
     stale = 0
-    if options.add_comments and not partial:
-        stale = adapter.strip_stale_scan_comments(bv, {r.anchor for r in results})
-    summary = adapter.apply_results(bv, results, comments=options.add_comments,
-                                    define_types=options.define_data_vars, structures=options.define_structures,
-                                    tags=options.add_tags)
+    with adapter.undo_group(bv):
+        if options.add_comments and not partial:
+            stale = adapter.strip_stale_scan_comments(bv, {r.anchor for r in results}, transaction=False)
+        summary = adapter.apply_results(bv, results, comments=options.add_comments,
+                                        define_types=options.define_data_vars, structures=options.define_structures,
+                                        tags=options.add_tags, transaction=False, cancelled=cancelled)
     if options.add_comments:
-        adapter.set_scan_addresses(bv, summary.addresses, keep_previous=partial)
-    return _summary_text(summary, stale, partial and options.add_comments), summary
+        adapter.set_scan_addresses(bv, summary.addresses, keep_previous=partial or summary.cancelled)
+    text = _summary_text(summary, stale, partial and options.add_comments)
+    if summary.cancelled:
+        text += "; cancelled before every result was annotated (what was annotated is recorded)"
+    return text, summary
 
 
 class LastScan(NamedTuple):
@@ -493,8 +558,10 @@ class LastScan(NamedTuple):
 
 def _last_scan(bv: Any) -> LastScan:
     """This session's full results of the last scan, else the stored (possibly cut) ones."""
+    key = adapter.view_key(bv)
     with _LOCK:
-        cached = _LAST_SCANS.get(adapter.view_key(bv))
+        cached = _LAST_SCANS.get(key)
+        _touch(_LAST_SCANS, key, MAX_CACHED_SCANS)
     if cached is not None:
         return LastScan(cached[0], cached[1], True)
     state = adapter.load_state(bv)
@@ -568,13 +635,17 @@ class ScanTask(bn.BackgroundTaskThread):
                 results = results[:config.max_results]
                 outcome.capped = True
         self.results = tuple(results)
+        newer = adapter.stored_state_is_newer(self.bv)
         if not self.annotate:
             annotated = "nothing (report only; run 'Annotate Last Scan Results' to apply these results)"
         elif not options.annotates:
             annotated = f"nothing ({_ALL_OFF})"
+        elif newer:
+            annotated = "nothing (a newer String Recognizers wrote this database's state; update the plugin)"
         else:
             self.progress = f"{MENU}: annotating {len(results)} strings"
-            annotated, self.summary = _apply_scan(self.bv, results, options)
+            annotated, self.summary = _apply_scan(self.bv, results, options,
+                                                  cancelled=lambda: bool(self.cancelled))
             if self.summary.unrecorded:
                 _notify(adapter.unrecorded_text(self.summary.unrecorded))
         endian = "big-endian" if config.byteorder == "big" else "little-endian"
@@ -592,9 +663,15 @@ class ScanTask(bn.BackgroundTaskThread):
         )
         if outcome.capped:
             info += (("Results", f"capped at {config.max_results}; later strings were dropped"),)
-        adapter.store_scan(self.bv, results, info, outcome.truncated)
+        if newer:
+            adapter.log("warn", adapter.NEWER_STATE_TEXT)
+            _notify(f"{adapter.NEWER_STATE_TEXT} The scan result was not stored.")
+        else:
+            adapter.store_scan(self.bv, results, info, outcome.truncated)
+        key = adapter.view_key(self.bv)
         with _LOCK:
-            _LAST_SCANS[adapter.view_key(self.bv)] = (tuple(results), info)
+            _LAST_SCANS[key] = (tuple(results), info)
+            _touch(_LAST_SCANS, key, MAX_CACHED_SCANS)
         adapter.log("info", f"{len(results)} strings; annotated: {annotated}")
         if options.show_report:
             title = f"{MENU}: {_view_name(self.bv)}"
@@ -604,13 +681,14 @@ class ScanTask(bn.BackgroundTaskThread):
                                 results_plaintext(results, title=title, context=context, more_hint=hint))
 
 
-def _recover(writes: Sequence[Any], options: Options, opcodes: Optional[Tuple[Op, ...]], auto: bool) -> Tuple[
-        Tuple[StackString, ...], Tuple[Any, ...]]:
+def _recover(writes: Sequence[Any], options: Options, opcodes: Optional[Tuple[Op, ...]], auto: bool,
+             should_cancel: Optional[Callable[[], bool]] = None) -> Tuple[Tuple[StackString, ...], Tuple[Any, ...]]:
     if auto:
         return recover_stack_strings_auto(writes, min_length=options.min_length,
-                                          min_printable_ratio=options.min_printable_ratio)
+                                          min_printable_ratio=options.min_printable_ratio,
+                                          should_cancel=should_cancel)
     return recover_stack_strings(writes, opcodes=opcodes, min_length=options.min_length,
-                                 min_printable_ratio=options.min_printable_ratio), ()
+                                 min_printable_ratio=options.min_printable_ratio, should_cancel=should_cancel), ()
 
 
 def _offer_analysis(bv: Any, func: Any, reason: str) -> None:
@@ -663,10 +741,14 @@ class StackStringsTask(bn.BackgroundTaskThread):
             adapter.log("warn", f"{func.name}: stack-string recovery cancelled; nothing was annotated")
             return
         try:
-            self.strings, self.decodings = _recover(collected.writes, options, self.opcodes, self.auto)
+            self.strings, self.decodings = _recover(collected.writes, options, self.opcodes, self.auto,
+                                                    lambda: bool(self.cancelled))
         except ParseError as exc:
             adapter.log("error", f"{func.name}: {exc}")
             _notify(f"Stack-string recovery for {func.name} failed: {exc}", error=True)
+            return
+        if self.cancelled:
+            adapter.log("warn", f"{func.name}: stack-string recovery cancelled; nothing was annotated")
             return
         if options.add_comments:
             changed = adapter.apply_stack_strings(self.bv, func, self.strings)
@@ -732,11 +814,14 @@ class AllStackStringsTask(bn.BackgroundTaskThread):
             examined += 1
             try:
                 strings = recover_stack_strings(collected.writes, min_length=options.min_length,
-                                                min_printable_ratio=options.min_printable_ratio)
+                                                min_printable_ratio=options.min_printable_ratio,
+                                                should_cancel=lambda: bool(self.cancelled))
             except ParseError as exc:
                 self.errors += 1
                 adapter.log("warn", f"{func.name}: {exc}")
                 continue
+            if self.cancelled:
+                break
             if strings:
                 self.found.append((func, strings))
         cancelled = bool(self.cancelled)
@@ -841,11 +926,45 @@ def scan_report_only_command(bv: Any) -> Optional[ScanTask]:
     return _start_scan(bv, False)
 
 
-def annotate_last_command(bv: Any) -> Optional[adapter.ApplySummary]:
-    """Command: annotate the results of the last scan with the current settings."""
+def _refuse_newer_state(bv: Any) -> bool:
+    """True (after telling the user) when a newer String Recognizers wrote this database's state."""
+    if not adapter.stored_state_is_newer(bv):
+        return False
+    adapter.log("warn", adapter.NEWER_STATE_TEXT)
+    _notify(adapter.NEWER_STATE_TEXT)
+    return True
+
+
+class AnnotateLastTask(bn.BackgroundTaskThread):
+    """Annotate the results of the last scan (cancellable; what was done is recorded)."""
+
+    def __init__(self, bv: Any, last: "LastScan", options: Options) -> None:
+        super().__init__(f"{MENU}: annotating {len(last.results)} strings", True)
+        self.bv = bv
+        self.last = last
+        self.options = options
+        self.summary: Optional[adapter.ApplySummary] = None
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:
+            _failed("Annotate Last Scan Results", exc)
+
+    def _run(self) -> None:
+        if _refuse_newer_state(self.bv):
+            return
+        results = self.last.results
+        text, self.summary = _apply_scan(self.bv, results, self.options, partial=self.last.partial,
+                                         cancelled=lambda: bool(self.cancelled))
+        adapter.log("info", f"annotated {len(results)} stored results: {text}")
+        _notify(f"Annotated {len(results)} strings of the last scan: {text}.")
+
+
+def annotate_last_command(bv: Any) -> Optional[AnnotateLastTask]:
+    """Command: annotate the results of the last scan with the current settings (in a background task)."""
     last = _last_scan(bv)
-    results = last.results
-    if not results:
+    if not last.results:
         _notify("There are no stored scan results; run 'Scan View' or 'Scan View (Report Only)' first.")
         return None
     options = Options.from_settings(bv)
@@ -854,10 +973,9 @@ def annotate_last_command(bv: Any) -> Optional[adapter.ApplySummary]:
         adapter.log("warn", text)
         _notify(text)
         return None
-    text, summary = _apply_scan(bv, results, options, partial=last.partial)
-    adapter.log("info", f"annotated {len(results)} stored results: {text}")
-    _notify(f"Annotated {len(results)} strings of the last scan: {text}.")
-    return summary
+    task = AnnotateLastTask(bv, last, options)
+    task.start()
+    return task
 
 
 def _pointer_results(bv: Any, address: int, config: ScanConfig) -> Tuple[List[RecognizedString], List[int]]:
@@ -973,53 +1091,97 @@ def _selection(bv: Any, start: int, length: int) -> bytes:
     return adapter.read_range(bv, start, length, MAX_SELECTION)
 
 
-def decode_range_command(bv: Any, start: int, length: int) -> Optional[List[DecodedString]]:
-    """Command: decode the selected bytes with user-supplied operations."""
+class DecodeTask(bn.BackgroundTaskThread):
+    """Decode a selection with the given operations (or, with ``ops=None``, the detected ones) and annotate it.
+
+    ``strings`` holds the decoded strings, or ``None`` when no operation was
+    detected or the task was cancelled.
+    """
+
+    def __init__(self, bv: Any, start: int, length: int, options: Options,
+                 ops: Optional[Tuple[Op, ...]] = None) -> None:
+        super().__init__(f"{MENU}: decoding {start:#x}", True)
+        self.bv = bv
+        self.start_address = start
+        self.length = length
+        self.options = options
+        self.ops = ops
+        self.strings: Optional[List[DecodedString]] = None
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:
+            _failed("Decode Selection", exc)
+
+    def _stopped(self) -> bool:
+        if self.cancelled:
+            adapter.log("warn", f"decoding {self.start_address:#x} was cancelled; nothing was annotated")
+            return True
+        return False
+
+    def _run(self) -> None:
+        bv, start, length, options = self.bv, self.start_address, self.length, self.options
+        data = _selection(bv, start, length)
+        context: List[str] = []
+        if self.ops is None:
+            self.progress = f"{MENU}: detecting the operations for {start:#x}"
+            guesses = rank_decodings(data, min_length=options.min_length,
+                                     min_printable_ratio=options.min_printable_ratio)
+            if self._stopped():
+                return
+            if not guesses:
+                text = (f"No single-key operation (xor_const, add, xor_index, add_index, sub_index) turns the "
+                        f"{len(data)} selected bytes at {start:#x} into text. Try 'Decode Selection...' with your "
+                        "own operations.")
+                adapter.log("info", text)
+                _notify(text)
+                return
+            best = guesses[0]
+            ops = best.ops
+            context.append(f"Detected operations: {format_opcodes(ops)} (text bytes {best.baseline} before, "
+                           f"{best.coverage} after)")
+            context += [f"Also possible: {format_opcodes(other.ops)} (text bytes {other.coverage})"
+                        for other in guesses[1:]]
+        else:
+            ops = self.ops
+        operations = format_opcodes(ops)
+        decoded = decode_bytes(ops, data)
+        strings = extract_strings(decoded, min_length=options.min_length,
+                                  min_printable_ratio=options.min_printable_ratio)
+        if self._stopped():
+            return
+        self.progress = f"{MENU}: annotating {len(strings)} decoded strings"
+        annotated = _annotate_decoded(bv, start, strings, operations, options)
+        self.strings = strings
+        if self.ops is None:
+            adapter.log("info", f"{start:#x}: detected {operations}: {len(strings)} strings")
+            context.insert(1, f"Annotated: {annotated}")
+        else:
+            adapter.log("info", f"{start:#x}: {len(data)} bytes decoded with {operations}: {len(strings)} strings")
+            context.append(f"Annotated: {annotated}")
+            if length > len(data):
+                context.append(f"Only the first {len(data)} of {length} selected bytes were decoded")
+        if options.show_report:
+            text = decoded_markdown(start, len(data), operations, decoded, strings, context=context)
+            adapter.show_report(bv, f"{MENU}: decoded {start:#x}", text, text)
+
+
+def decode_range_command(bv: Any, start: int, length: int) -> Optional[DecodeTask]:
+    """Command: decode the selected bytes with user-supplied operations (in a background task)."""
     ops = _ask_opcodes(bv, f"{MENU}: decode selection")
     if ops is None:
         return None
-    options = Options.from_settings(bv)
-    data = _selection(bv, start, length)
-    decoded = decode_bytes(ops, data)
-    strings = extract_strings(decoded, min_length=options.min_length, min_printable_ratio=options.min_printable_ratio)
-    operations = format_opcodes(ops)
-    annotated = _annotate_decoded(bv, start, strings, operations, options)
-    adapter.log("info", f"{start:#x}: {len(data)} bytes decoded with {operations}: {len(strings)} strings")
-    if options.show_report:
-        context = [f"Annotated: {annotated}"]
-        if length > len(data):
-            context.append(f"Only the first {len(data)} of {length} selected bytes were decoded")
-        text = decoded_markdown(start, len(data), operations, decoded, strings, context=context)
-        adapter.show_report(bv, f"{MENU}: decoded {start:#x}", text, text)
-    return strings
+    task = DecodeTask(bv, start, length, Options.from_settings(bv), ops)
+    task.start()
+    return task
 
 
-def decode_range_auto_command(bv: Any, start: int, length: int) -> Optional[List[DecodedString]]:
+def decode_range_auto_command(bv: Any, start: int, length: int) -> DecodeTask:
     """Command: find the single-key operation that turns the selection into text, then decode with it."""
-    options = Options.from_settings(bv)
-    data = _selection(bv, start, length)
-    guesses = rank_decodings(data, min_length=options.min_length, min_printable_ratio=options.min_printable_ratio)
-    if not guesses:
-        text = (f"No single-key operation (xor_const, add, xor_index, add_index, sub_index) turns the "
-                f"{len(data)} selected bytes at {start:#x} into text. Try 'Decode Selection...' with your own "
-                "operations.")
-        adapter.log("info", text)
-        _notify(text)
-        return None
-    best = guesses[0]
-    operations = format_opcodes(best.ops)
-    decoded = decode_bytes(best.ops, data)
-    strings = extract_strings(decoded, min_length=options.min_length, min_printable_ratio=options.min_printable_ratio)
-    annotated = _annotate_decoded(bv, start, strings, operations, options)
-    adapter.log("info", f"{start:#x}: detected {operations}: {len(strings)} strings")
-    if options.show_report:
-        context = [f"Detected operations: {operations} (text bytes {best.baseline} before, {best.coverage} after)",
-                   f"Annotated: {annotated}"]
-        for other in guesses[1:]:
-            context.append(f"Also possible: {format_opcodes(other.ops)} (text bytes {other.coverage})")
-        text = decoded_markdown(start, len(data), operations, decoded, strings, context=context)
-        adapter.show_report(bv, f"{MENU}: decoded {start:#x}", text, text)
-    return strings
+    task = DecodeTask(bv, start, length, Options.from_settings(bv))
+    task.start()
+    return task
 
 
 def show_last_report_command(bv: Any) -> str:
@@ -1039,31 +1201,105 @@ def show_last_report_command(bv: Any) -> str:
     return markdown
 
 
-def export_last_command(bv: Any) -> Optional[str]:
-    """Command: save the last scan's results as CSV or JSON."""
+class ExportTask(bn.BackgroundTaskThread):
+    """Write the last scan's results to ``path`` as CSV or JSON, piece by piece (cancellable)."""
+
+    def __init__(self, bv: Any, last: "LastScan", path: str) -> None:
+        super().__init__(f"{MENU}: exporting {len(last.results)} strings", True)
+        self.bv = bv
+        self.last = last
+        self.path = path
+        self.completed = False
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:
+            _failed("Export Last Scan", exc)
+
+    def _run(self) -> None:
+        last, path = self.last, self.path
+        as_json = path.lower().endswith(".json")
+        pieces: Iterable[str] = iter_results_json(last.results, last.info) if as_json else iter_results_csv(
+            last.results)
+        with open(path, "w", encoding="utf-8", newline="") as handle:
+            for count, piece in enumerate(pieces):
+                if count % _TASK_POLL == 0 and self.cancelled:
+                    message = f"The export was cancelled; {path} holds only part of the results."
+                    adapter.log("warn", message)
+                    _notify(message)
+                    return
+                handle.write(piece)
+        self.completed = True
+        note = "" if last.in_session else f" ({_stored_note(last)})"
+        message = f"Exported {len(last.results)} strings to {path}{note}."
+        adapter.log("info", message)
+        _notify(message)
+
+
+def export_last_command(bv: Any) -> Optional[ExportTask]:
+    """Command: save the last scan's results as CSV or JSON (written in a background task)."""
     last = _last_scan(bv)
-    results, info = last.results, last.info
-    if not results:
+    if not last.results:
         _notify("There are no scan results to export; run 'Scan View' or 'Scan View (Report Only)' first.")
         return None
-    default = f"{Path(_view_name(bv)).stem}-strings.csv"
+    default = f"{PurePosixPath(_view_name(bv)).stem}-strings.csv"
     path = adapter.ask_save_filename("Export the last scan (.csv or .json)", "CSV (*.csv);;JSON (*.json)", default)
     if path is None:
         return None
     if not Path(path).suffix:
         path += ".csv"
-    as_json = path.lower().endswith(".json")
-    text = results_json(results, info) if as_json else results_csv(results)
-    with open(path, "w", encoding="utf-8", newline="") as handle:
-        handle.write(text)
-    note = "" if last.in_session else f" ({_stored_note(last)})"
-    message = f"Exported {len(results)} strings to {path}{note}."
-    adapter.log("info", message)
-    _notify(message)
-    return path
+    task = ExportTask(bv, last, path)
+    task.start()
+    return task
 
 
-def clear_command(bv: Any) -> Optional[adapter.ClearSummary]:
+class ClearTask(bn.BackgroundTaskThread):
+    """Remove what the plugin added (cancellable; what was not removed stays recorded for the next cleanup)."""
+
+    def __init__(self, bv: Any, remove_vars: bool) -> None:
+        super().__init__(f"{MENU}: clearing annotations", True)
+        self.bv = bv
+        self.remove_vars = remove_vars
+        self.summary: Optional[adapter.ClearSummary] = None
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:
+            _failed("Clear Annotations", exc)
+
+    def _run(self) -> None:
+        if _refuse_newer_state(self.bv):
+            return
+        remove_vars = self.remove_vars
+        summary = self.summary = adapter.clear_annotations(self.bv, data_vars=remove_vars, tags=True,
+                                                           cancelled=lambda: bool(self.cancelled))
+        text = (f"Removed the String Recognizers comment lines at {summary.comments} addresses, the tags at "
+                f"{summary.tags} addresses, {summary.data_vars} data variables and {summary.types} structure "
+                "types.")
+        if summary.kept_data_vars:
+            text += f" {summary.kept_data_vars} data variables you changed since were kept."
+        if summary.types_in_use:
+            text += (f" The structure types {', '.join(summary.types_in_use)} were kept because something else "
+                     "still uses them.")
+        if summary.types_changed:
+            text += f" The structure types {', '.join(summary.types_changed)} you changed since were kept."
+        if summary.types_failed:
+            text += f" The structure types {', '.join(summary.types_failed)} could not be removed (see the log)."
+        if not remove_vars:
+            text += " Data variables and structure types were kept."
+        if summary.incomplete:
+            text += (" Some annotations were never recorded because the annotation index was full when they were "
+                     "made, so they could not be removed.")
+        if summary.cancelled:
+            text += (" The cleanup was cancelled; what was not removed yet is still recorded, so 'Clear "
+                     "Annotations...' can remove it later.")
+        adapter.log("info", text)
+        _notify(text)
+
+
+def clear_command(bv: Any) -> Optional[ClearTask]:
     """Command: remove the comment lines, tags and (optionally) data variables String Recognizers added."""
     remove_vars = True
     if adapter.ui_enabled():
@@ -1074,26 +1310,9 @@ def clear_command(bv: Any) -> Optional[adapter.ClearSummary]:
         if index is None:
             return None
         remove_vars = index == 0
-    summary = adapter.clear_annotations(bv, data_vars=remove_vars, tags=True)
-    text = (f"Removed the String Recognizers comment lines at {summary.comments} addresses, the tags at "
-            f"{summary.tags} addresses, {summary.data_vars} data variables and {summary.types} structure types.")
-    if summary.kept_data_vars:
-        text += f" {summary.kept_data_vars} data variables you changed since were kept."
-    if summary.types_in_use:
-        text += (f" The structure types {', '.join(summary.types_in_use)} were kept because something else still "
-                 "uses them.")
-    if summary.types_changed:
-        text += f" The structure types {', '.join(summary.types_changed)} you changed since were kept."
-    if summary.types_failed:
-        text += f" The structure types {', '.join(summary.types_failed)} could not be removed (see the log)."
-    if not remove_vars:
-        text += " Data variables and structure types were kept."
-    if summary.incomplete:
-        text += (" Some annotations were never recorded because the annotation index was full when they were "
-                 "made, so they could not be removed.")
-    adapter.log("info", text)
-    _notify(text)
-    return summary
+    task = ClearTask(bv, remove_vars)
+    task.start()
+    return task
 
 
 def _has_view(bv: Any) -> bool:
@@ -1174,6 +1393,7 @@ def _hlil_config(view: Any) -> ScanConfig:
     now = time.monotonic()
     with _LOCK:
         cached = _HLIL_CACHE.get(key)
+        _touch(_HLIL_CACHE, key, MAX_CACHED_VIEWS)
     if cached is not None and now - cached[0] < HLIL_CONFIG_TTL:
         return cached[1]
     try:
@@ -1183,6 +1403,7 @@ def _hlil_config(view: Any) -> ScanConfig:
         config = ScanConfig(ptrsize=adapter.pointer_size(view))
     with _LOCK:
         _HLIL_CACHE[key] = (now, config)
+        _touch(_HLIL_CACHE, key, MAX_CACHED_VIEWS)
     return config
 
 

@@ -1,5 +1,6 @@
-"""std::string layouts, hand-assembled from the library sources (MS STL <xstring>, libstdc++ basic_string.h /
-cow_string.h, libc++ <string>) and round-tripped through the builder."""
+"""std::string layouts: synthetic objects hand-assembled from the memory layouts described in
+``string_recognizers/core/stdstring.py`` (Microsoft STL, libstdc++ C++11 and copy-on-write, libc++) and round-tripped
+through the builder.  No library code is used."""
 
 import random
 import struct

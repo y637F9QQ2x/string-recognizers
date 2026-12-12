@@ -263,17 +263,17 @@ def test_decode_range_command(settings, monkeypatch):
     secret = encode_bytes([("xor_index", 0x10)], b"http://example.invalid/payload\x00")
     view.write(DATA + 0x800, secret)
     bn.queue_response("get_form_input", "xor_index 0x10")
-    strings = plugin.decode_range_command(view, DATA + 0x800, len(secret))
+    strings = plugin.decode_range_command(view, DATA + 0x800, len(secret)).strings
     assert [s.value for s in strings] == ["http://example.invalid/payload"]
     assert view.comments[DATA + 0x800] == f'{MARKER}decoded (xor_index 0x10): "http://example.invalid/payload"'
     assert ("| [`0x402800`](binaryninja://?expr=0x402800) | +0x0 | utf-8 | http://example.invalid/payload |"
             in bn.REPORTS[-1][2])
     bn.queue_response("get_form_input", "not")
-    assert plugin.decode_range_command(view, DATA + 0xA00, 64) == []  # zero bytes decode to 0xff noise
+    assert plugin.decode_range_command(view, DATA + 0xA00, 64).strings == []  # zero bytes decode to 0xff noise
     assert "No plausible strings" in bn.REPORTS[-1][2]
     monkeypatch.setattr(plugin, "MAX_SELECTION", 8)
     bn.queue_response("get_form_input", "xor_index 0x10")
-    assert [s.value for s in plugin.decode_range_command(view, DATA + 0x800, len(secret))] == ["http://e"]
+    assert [s.value for s in plugin.decode_range_command(view, DATA + 0x800, len(secret)).strings] == ["http://e"]
     assert any("decoding only the first 0x8" in entry[1] for entry in bn.LOG)
 
 
@@ -291,7 +291,7 @@ def test_show_last_report_and_clear(settings):
     report = plugin.show_last_report_command(view)
     assert "| [`0x40101c`](binaryninja://?expr=0x40101c) | Delphi UnicodeString | 8 | True |" in report
     bn.queue_response("get_choice_input", 0)  # comments, tags and data variables
-    assert plugin.clear_command(view).comments == 4
+    assert plugin.clear_command(view).summary.comments == 4
     assert view.comments == {} and func.comments == {}
     assert plugin.show_last_report_command(view).count("Delphi") >= 1  # the stored scan stays available
 
@@ -374,7 +374,8 @@ def test_stack_strings_without_comments_or_report(settings):
     secret = encode_bytes([("not", 0)], b"plain text here\x00")
     view.write(DATA + 0x900, secret)
     bn.queue_response("get_form_input", "not")
-    assert [s.value for s in plugin.decode_range_command(view, DATA + 0x900, len(secret))] == ["plain text here"]
+    assert [s.value for s in plugin.decode_range_command(view, DATA + 0x900, len(secret)).strings] == [
+        "plain text here"]
     assert DATA + 0x900 not in view.comments and bn.REPORTS == []
     view.write(DATA + 0x400, b"\x0a\x00\x00\x00" + "Hello".encode("utf-16-le") + b"\x00\x00")
     bn.queue_response("get_choice_input", 0)

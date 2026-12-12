@@ -1,8 +1,9 @@
 """Delphi and Free Pascal string layouts: ShortString, AnsiString and UnicodeString.
 
-References: Embarcadero DocWiki "Internal Data Formats (Delphi)", the
-``StrRec`` record of ``System.pas`` and Free Pascal's ``TAnsiRec`` /
-``TUnicodeRec`` (``rtl/inc/astrings.inc``, ``ustrings.inc``).
+References (public documentation): Embarcadero DocWiki "Internal Data
+Formats (Delphi)" and the Free Pascal Programmer's Guide (memory layout of
+ansistrings).  The code below reads these documented memory layouts and
+contains no Delphi or Free Pascal code.
 
 * **ShortString** -- one length byte (0-255) followed by that many
   single-byte characters; no terminator.  RTTI names are ShortStrings
@@ -18,7 +19,7 @@ References: Embarcadero DocWiki "Internal Data Formats (Delphi)", the
       offset   0  characters, then one #0 character
 
   Delphi 2007 and earlier (32-bit only) store just ``refCnt`` and
-  ``length``.  The 64-bit Delphi ``StrRec`` also declares 4 padding bytes
+  ``length``.  The 64-bit Delphi string record also has 4 padding bytes
   before ``codePage``; compiled literals do not reliably contain them, so
   they are neither read nor required.
 

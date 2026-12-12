@@ -15,10 +15,11 @@ ENTRY = ROOT / "__init__.py"
 LOCAL_NAMES = {PACKAGE.name} | {p.stem for p in SOURCES} | {"core"}
 CORE_STDLIB = {"__future__", "bisect", "codecs", "collections", "dataclasses", "json", "re", "struct", "types",
                "typing", "unicodedata"}
-FORBIDDEN_MODULES = {"subprocess", "socket", "urllib", "http", "ftplib", "smtplib", "telnetlib", "ctypes", "pickle",
-                     "marshal", "shelve", "requests", "multiprocessing", "webbrowser", "tomllib", "asyncio"}
+FORBIDDEN_MODULES = {"subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "ctypes",
+                     "pickle", "marshal", "shelve", "requests", "multiprocessing", "webbrowser", "tomllib", "asyncio"}
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
-FORBIDDEN_ATTRIBUTE_CALLS = {("os", "system"), ("os", "popen"), ("os", "startfile")}
+FORBIDDEN_ATTRIBUTE_CALLS = {("os", "system"), ("os", "popen"), ("os", "startfile"), ("os", "fork"), ("os", "remove"),
+                             ("os", "unlink")}
 FORBIDDEN_TYPING = {"Self", "override", "TypeAliasType", "ReadOnly", "TypeIs", "Never", "LiteralString", "Required",
                     "NotRequired", "Unpack", "assert_never", "reveal_type", "dataclass_transform"}
 POST_310_NODES = {"TryStar", "TypeAlias", "TypeVar", "ParamSpec", "TypeVarTuple"}
@@ -126,6 +127,32 @@ def test_no_dangerous_code(path):
                                                       ("itertools", "batched")}
         if isinstance(node, ast.Name):
             assert node.id not in {"ExceptionGroup", "BaseExceptionGroup"}
+
+
+def test_forbidden_calls_are_detected():
+    """The checks above catch what they are meant to catch."""
+    for snippet in ("import ssl", "os.fork()", "os.remove(p)", "os.unlink(p)", "os.spawnv(0, p, [])",
+                    "os.execv(p, [])"):
+        tree = ast.parse(snippet)
+        imported = {module.split(".")[0] for _node, _level, module in imports(tree)}
+        calls = {(n.func.value.id, n.func.attr) for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)}
+        assert imported & FORBIDDEN_MODULES or calls & FORBIDDEN_ATTRIBUTE_CALLS or any(
+            module == "os" and attr.startswith(("exec", "spawn")) for module, attr in calls), snippet
+
+
+@pytest.mark.parametrize("path", CORE, ids=ids)
+def test_core_does_no_file_io(path):
+    for node in ast.walk(parse(path)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        assert not (isinstance(func, ast.Name) and func.id == "open"), f"{path.name}:{node.lineno} calls open()"
+        if isinstance(func, ast.Attribute):
+            assert not func.attr.startswith(("read_", "write_")) or func.attr in {"read_exact"}, \
+                f"{path.name}:{node.lineno} calls {func.attr}() (file access belongs to the adapter)"
+            assert func.attr not in {"open", "mkdir", "rmdir", "unlink", "touch"}, \
+                f"{path.name}:{node.lineno} calls {func.attr}()"
 
 
 def _quote(token_text):

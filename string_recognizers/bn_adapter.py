@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 import binaryninja as bn
 
 from .core import pe
+from .core import scanner as core_scanner
 from .core.errors import ParseError
 from .core.models import RecognizedString
 from .core.reader import MAX_READ_BYTES
@@ -26,14 +27,15 @@ from .core.report import (DataDefinition, comment_line, data_definitions, decode
 from .core.scanner import (ScanConfig, recognize_at as core_recognize_at, recognize_pointer, resolve_overlaps,
                            result_origin, scan)
 from .core.stackstring import MAX_WRITE_BYTES, MAX_WRITES, DecodedString, StackString, StackWrite
-from .core.storage import (MAX_ANNOTATIONS, AnnotationIndex, State, dump_state, load_state as parse_state,
-                           merge_annotations_fit, replace_scan_addresses)
+from .core.storage import (MAX_ANNOTATIONS, AnnotationIndex, NewerStateError, State, dump_state,
+                           load_state as parse_state, merge_annotations_fit, replace_scan_addresses)
 from .core.typefilter import pointer_target_accepted
 
 __all__ = [
     "CHUNK_BYTES",
     "LAST_OPS_KEY",
     "LOGGER_NAME",
+    "NEWER_STATE_TEXT",
     "STATE_KEY",
     "TAG_TYPE",
     "ApplySummary",
@@ -78,10 +80,12 @@ __all__ = [
     "show_message",
     "show_report",
     "store_scan",
+    "stored_state_is_newer",
     "string_table_results",
     "strip_stale_scan_comments",
     "type_fingerprint",
     "ui_enabled",
+    "undo_group",
     "unrecorded_text",
     "view_key",
 ]
@@ -119,6 +123,11 @@ _FPC_SYMBOLS = ("FPC_INITIALIZEUNITS", "fpc_initializeunits", "FPC_LIBMAIN", "fp
                 "FPC_ANSISTR_ASSIGN", "fpc_do_exit", "FPC_DO_EXIT")
 _FPC_VERSION_PREFIXES = (b"FPC 2.", b"FPC 3.", b"FPC 4.")
 _MAX_FPC_PROBES = 64
+#: Long annotation loops poll their ``cancelled`` callback every this many items.
+_CANCEL_POLL = 256
+NEWER_STATE_TEXT = ("The String Recognizers state stored in this database was written by a newer version of the "
+                    "plugin, so this version leaves it unchanged. Update String Recognizers to annotate this "
+                    "database or to clear its annotations.")
 
 
 def log(level: str, message: str) -> None:
@@ -312,10 +321,28 @@ class ViewScan:
         return self.limited or self.capped
 
 
+def _read_window(memory: ViewMemory, address: int, length: int) -> bytes:
+    """``length`` bytes at ``address`` in reads of at most ``MAX_READ_BYTES`` (fewer where the view ends)."""
+    pieces: List[bytes] = []
+    while length > 0:
+        want = min(length, MAX_READ_BYTES)
+        piece = memory.read(address, want)
+        pieces.append(piece)
+        if len(piece) < want:
+            break
+        address += want
+        length -= want
+    return b"".join(pieces)
+
+
 def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *, max_bytes: int,
               progress: Optional[Callable[[int, int], None]] = None,
               cancelled: Optional[Callable[[], bool]] = None, chunk: int = CHUNK_BYTES) -> ViewScan:
-    """Scan ``ranges`` of the view window by window (at most ``max_bytes`` in total)."""
+    """Scan ``ranges`` of the view window by window (at most ``max_bytes`` in total).
+
+    The scan stops (``capped``) once it kept more than twice ``max_results``
+    results or more than ``scanner.MAX_SCAN_CHARS`` characters of text.
+    """
     memory = ViewMemory(bv)
     is_cancelled = cancelled if cancelled is not None else (lambda: False)
     total = sum(end - start for start, end in ranges)
@@ -324,8 +351,9 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
     except Exception:
         bounds = None
     found: List[RecognizedString] = []
+    chars = 0
     done = 0
-    limited = capped = False
+    limited = capped = full = False
     for start, end in ranges:
         pos = start
         while pos < end:
@@ -337,11 +365,13 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
             keep_end = min(end, pos + chunk, pos + (max_bytes - done))
             window_start = max(start, pos - _WINDOW_PREFIX)
             window_end = min(end, keep_end + config.max_string_bytes + _WINDOW_PREFIX)
-            data = memory.read(window_start, window_end - window_start)
+            data = _read_window(memory, window_start, window_end - window_start)
             outcome = scan(data, base=window_start, config=config, memory=memory, should_cancel=is_cancelled,
                            pointer_range=bounds)
             # A result belongs to the window that holds the structure it was found through.
-            found.extend(r for r in outcome.results if pos <= result_origin(r) < keep_end)
+            kept = [r for r in outcome.results if pos <= result_origin(r) < keep_end]
+            found.extend(kept)
+            chars += sum(len(r.value) for r in kept)
             capped = capped or outcome.truncated
             done += keep_end - pos
             if progress is not None:
@@ -349,7 +379,10 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
             if outcome.cancelled:
                 return ViewScan(resolve_overlaps(found), done, total, limited, capped, True)
             pos = keep_end
-        if limited:
+            if len(found) > 2 * config.max_results or chars > core_scanner.MAX_SCAN_CHARS:
+                capped = full = True
+                break
+        if limited or full:
             break
     results = resolve_overlaps(found)
     if len(results) > config.max_results:
@@ -592,6 +625,7 @@ class ApplySummary:
     tags: int = 0
     errors: int = 0
     unrecorded: int = 0  # annotations made but left out of the full annotation index
+    cancelled: bool = False  # stopped early; what was done is recorded
     addresses: List[int] = field(default_factory=list)
     defined: List[Tuple[int, str]] = field(default_factory=list)
     types: List[Tuple[str, str]] = field(default_factory=list)  # (name, fingerprint) of structure types defined
@@ -608,11 +642,22 @@ class ClearSummary:
     types_changed: List[str] = field(default_factory=list)  # kept: changed since the plugin defined them
     types_failed: List[str] = field(default_factory=list)  # kept: Binary Ninja refused to remove them
     incomplete: bool = False  # the index missed annotations, so some were not removed
+    cancelled: bool = False  # stopped early; what was not removed yet stays recorded
 
 
-def _undo_group(bv: Any) -> Any:
+def undo_group(bv: Any) -> Any:
+    """One undo step for the changes made inside the ``with`` block (a no-op without the API)."""
     transaction = getattr(bv, "undoable_transaction", None)
     return transaction() if transaction is not None else contextlib.nullcontext()
+
+
+def _maybe_undo_group(bv: Any, transaction: bool) -> Any:
+    return undo_group(bv) if transaction else contextlib.nullcontext()
+
+
+def _poll(cancelled: Optional[Callable[[], bool]], count: int) -> bool:
+    """True when ``cancelled`` (polled every :data:`_CANCEL_POLL` items) asks to stop."""
+    return cancelled is not None and count % _CANCEL_POLL == 0 and bool(cancelled())
 
 
 def _definition_bytes(definition: DataDefinition) -> int:
@@ -697,28 +742,62 @@ def _can_define(bv: Any, definition: DataDefinition) -> bool:
     return existing is None or bool(getattr(existing, "auto_discovered", False))
 
 
-def load_state(bv: Any) -> State:
-    """The stored plugin state, or an empty one when absent or unreadable."""
+def _read_state(bv: Any, quiet: bool = False) -> Tuple[State, bool]:
+    """``(stored state, written by a newer version)``; an absent, unreadable or newer state reads as empty."""
     try:
         raw = bv.query_metadata(STATE_KEY)
     except KeyError:
-        return State()
+        return State(), False
     except Exception as exc:
-        log("warn", f"could not read stored state: {exc}")
-        return State()
+        if not quiet:
+            log("warn", f"could not read stored state: {exc}")
+        return State(), False
     if not isinstance(raw, str):
-        log("warn", "ignoring stored state of unexpected type")
-        return State()
+        if not quiet:
+            log("warn", "ignoring stored state of unexpected type")
+        return State(), False
     try:
-        return parse_state(raw)
+        return parse_state(raw), False
+    except NewerStateError as exc:
+        if not quiet:
+            log("warn", f"the stored state was written by a newer String Recognizers and is not used: {exc}")
+        return State(), True
     except ParseError as exc:
-        log("warn", f"ignoring corrupt stored state: {exc}")
-        return State()
+        if not quiet:
+            log("warn", f"ignoring corrupt stored state: {exc}")
+        return State(), False
+
+
+def load_state(bv: Any) -> State:
+    """The stored plugin state, or an empty one when absent, unreadable or written by a newer version."""
+    return _read_state(bv)[0]
+
+
+def stored_state_is_newer(bv: Any) -> bool:
+    """True when a newer version of the plugin wrote this database's state (this version must not change it)."""
+    return _read_state(bv, quiet=True)[1]
+
+
+def _load_for_update(bv: Any) -> State:
+    """The stored state, to change and save again; raises ParseError when a newer version wrote it."""
+    state, newer = _read_state(bv)
+    if newer:
+        raise ParseError(NEWER_STATE_TEXT)
+    return state
+
+
+def _write_state(bv: Any, state: State) -> None:
+    bv.store_metadata(STATE_KEY, dump_state(state))
 
 
 def save_state(bv: Any, state: State) -> None:
-    """Store ``state`` (at most ``MAX_DOCUMENT_CHARS`` characters; results that do not fit are left out)."""
-    bv.store_metadata(STATE_KEY, dump_state(state))
+    """Store ``state`` (at most ``MAX_DOCUMENT_CHARS`` characters; results that do not fit are left out).
+
+    Raises ParseError instead of overwriting a state a newer version of the plugin wrote.
+    """
+    if stored_state_is_newer(bv):
+        raise ParseError(NEWER_STATE_TEXT)
+    _write_state(bv, state)
 
 
 def load_last_ops(bv: Any) -> str:
@@ -747,11 +826,23 @@ def unrecorded_text(count: int) -> str:
 def _remember(bv: Any, data: Sequence[int] = (), function: Sequence[Tuple[int, int]] = (),
               data_vars: Sequence[Tuple[int, str]] = (), tags: Sequence[int] = (),
               types: Sequence[Tuple[str, str]] = (), notify: bool = True) -> int:
-    """Record annotations in the index; returns how many did not fit (logged, and shown when ``notify``)."""
+    """Record annotations in the index; returns how many did not fit (logged, and shown when ``notify``).
+
+    A state a newer version of the plugin wrote is left unchanged (logged and shown; nothing counts as dropped).
+    """
     with _STATE_LOCK:
-        state = load_state(bv)
-        annotations, dropped = merge_annotations_fit(state.annotations, data, function, data_vars, tags, types)
-        save_state(bv, dataclasses.replace(state, annotations=annotations))
+        try:
+            state = _load_for_update(bv)
+        except ParseError:
+            state = None
+        if state is not None:
+            annotations, dropped = merge_annotations_fit(state.annotations, data, function, data_vars, tags, types)
+            _write_state(bv, dataclasses.replace(state, annotations=annotations))
+    if state is None:
+        log("warn", NEWER_STATE_TEXT)
+        if ui_enabled():
+            show_message(LOGGER_NAME, NEWER_STATE_TEXT)
+        return 0
     if dropped:
         text = unrecorded_text(dropped)
         log("warn", text)
@@ -762,10 +853,10 @@ def _remember(bv: Any, data: Sequence[int] = (), function: Sequence[Tuple[int, i
 
 def store_scan(bv: Any, results: Sequence[RecognizedString], info: Sequence[Tuple[str, str]],
                truncated: bool) -> None:
-    """Replace the stored scan result; the annotation index is kept."""
+    """Replace the stored scan result; the annotation index is kept (ParseError for a newer state)."""
     with _STATE_LOCK:
-        state = load_state(bv)
-        save_state(bv, State(tuple(results), state.annotations, tuple(info), truncated))
+        state = _load_for_update(bv)
+        _write_state(bv, State(tuple(results), state.annotations, tuple(info), truncated))
 
 
 def set_scan_addresses(bv: Any, addresses: Iterable[int], keep_previous: bool = False) -> None:
@@ -773,31 +864,36 @@ def set_scan_addresses(bv: Any, addresses: Iterable[int], keep_previous: bool = 
 
     ``keep_previous`` adds them to the recorded ones instead (when the
     annotated results are only part of a scan, the rest still counts).
+    Raises ParseError for a state a newer version wrote.
     """
     with _STATE_LOCK:
-        state = load_state(bv)
+        state = _load_for_update(bv)
         scan = set(addresses) | (set(state.annotations.scan) if keep_previous else set())
-        save_state(bv, dataclasses.replace(state, annotations=replace_scan_addresses(state.annotations, scan)))
+        _write_state(bv, dataclasses.replace(state, annotations=replace_scan_addresses(state.annotations, scan)))
 
 
-def strip_stale_scan_comments(bv: Any, keep: Iterable[int]) -> int:
-    """Remove the plugin's lines at addresses the last scan commented but ``keep`` does not contain."""
+def strip_stale_scan_comments(bv: Any, keep: Iterable[int], *, transaction: bool = True) -> int:
+    """Remove the plugin's lines at addresses the last scan commented but ``keep`` does not contain.
+
+    The stored state is only read, so the state lock is not held while the
+    comments change.  ``transaction=False`` leaves the undo step to the caller.
+    """
     keep_set = set(keep)
     removed = 0
     with _STATE_LOCK:
         state = load_state(bv)
-        with _undo_group(bv):
-            for address in state.annotations.scan:
-                if address in keep_set:
-                    continue
-                try:
-                    existing = bv.get_comment_at(address)
-                    stripped = strip_comment(existing)
-                    if stripped != existing:
-                        bv.set_comment_at(address, stripped)
-                        removed += 1
-                except Exception as exc:
-                    log("debug", f"comment at {address:#x} could not be cleaned: {exc}")
+    with _maybe_undo_group(bv, transaction):
+        for address in state.annotations.scan:
+            if address in keep_set:
+                continue
+            try:
+                existing = bv.get_comment_at(address)
+                stripped = strip_comment(existing)
+                if stripped != existing:
+                    bv.set_comment_at(address, stripped)
+                    removed += 1
+            except Exception as exc:
+                log("debug", f"comment at {address:#x} could not be cleaned: {exc}")
     return removed
 
 
@@ -813,13 +909,17 @@ def _ensure_tag_type(bv: Any) -> bool:
 
 def apply_results(bv: Any, results: Sequence[RecognizedString], *, comments: bool = True,
                   define_types: bool = True, structures: bool = False, tags: bool = False,
-                  ptrsize: Optional[int] = None) -> ApplySummary:
+                  ptrsize: Optional[int] = None, transaction: bool = True,
+                  cancelled: Optional[Callable[[], bool]] = None) -> ApplySummary:
     """Comment every result at its anchor, define data variables and tag the anchors (in one undo step).
 
     ``structures`` also types the structures (Delphi headers, ``UNICODE_STRING``
     / ``ANSI_STRING``, ``std::string`` objects) when ``define_types`` is set.
     Annotations that do not fit in the annotation index are counted in
-    ``unrecorded`` (the caller tells the user).
+    ``unrecorded`` (the caller tells the user).  ``transaction=False`` leaves
+    the undo step to the caller.  ``cancelled`` is polled every
+    :data:`_CANCEL_POLL` items; when it returns true the work stops,
+    ``summary.cancelled`` is set and what was done is recorded.
     """
     summary = ApplySummary()
     lines: Dict[int, List[str]] = {}
@@ -829,9 +929,12 @@ def apply_results(bv: Any, results: Sequence[RecognizedString], *, comments: boo
     memory = ViewMemory(bv)
     cache: Dict[str, Any] = {}
     tagged: List[int] = []
-    with _undo_group(bv):
+    with _maybe_undo_group(bv, transaction):
         if comments:
-            for address in sorted(lines):
+            for count, address in enumerate(sorted(lines)):
+                if _poll(cancelled, count):
+                    summary.cancelled = True
+                    break
                 try:
                     existing = bv.get_comment_at(address)
                     merged = merge_comment(existing, lines[address])
@@ -842,8 +945,11 @@ def apply_results(bv: Any, results: Sequence[RecognizedString], *, comments: boo
                 except Exception as exc:
                     summary.errors += 1
                     log("debug", f"comment at {address:#x} failed: {exc}")
-        if define_types:
-            for result in results:
+        if define_types and not summary.cancelled:
+            for count, result in enumerate(results):
+                if _poll(cancelled, count):
+                    summary.cancelled = True
+                    break
                 for definition in data_definitions(result, ptrsize=p if structures else None, memory=memory):
                     try:
                         if not _can_define(bv, definition):
@@ -862,8 +968,11 @@ def apply_results(bv: Any, results: Sequence[RecognizedString], *, comments: boo
                     except Exception as exc:
                         summary.errors += 1
                         log("debug", f"data variable at {definition.address:#x} failed: {exc}")
-        if tags and lines and _ensure_tag_type(bv):
-            for address in sorted(lines):
+        if tags and lines and not summary.cancelled and _ensure_tag_type(bv):
+            for count, address in enumerate(sorted(lines)):
+                if _poll(cancelled, count):
+                    summary.cancelled = True
+                    break
                 try:
                     bv.add_tag(address, TAG_TYPE, lines[address][0][len("[SR] "):], True)
                     tagged.append(address)
@@ -886,7 +995,7 @@ def apply_stack_strings_many(bv: Any, found: Sequence[Tuple[Any, Sequence[StackS
     """:func:`apply_stack_strings` for several functions in one undo step."""
     changed = 0
     remembered: List[Tuple[int, int]] = []
-    with _undo_group(bv):
+    with undo_group(bv):
         for func, strings in found:
             lines: Dict[int, List[str]] = {}
             for item in strings:
@@ -909,7 +1018,7 @@ def annotate_decoded(bv: Any, start: int, strings: Sequence[DecodedString], oper
     for item in strings:
         lines.setdefault(start + item.offset, []).append(decoded_comment_line(item.value, operations))
     changed = 0
-    with _undo_group(bv):
+    with undo_group(bv):
         for address in sorted(lines):
             existing = bv.get_comment_at(address)
             merged = merge_comment(existing, lines[address])
@@ -979,25 +1088,46 @@ def _remove_types(bv: Any, types: Sequence[Tuple[str, str]], vanished: Iterable[
     return tuple(item for item in types if item[0] in kept)
 
 
-def clear_annotations(bv: Any, *, data_vars: bool = True, tags: bool = True) -> ClearSummary:
+def clear_annotations(bv: Any, *, data_vars: bool = True, tags: bool = True,
+                      cancelled: Optional[Callable[[], bool]] = None) -> ClearSummary:
     """Remove the plugin's comment lines, and (optionally) its unchanged data variables, structure types and tags.
 
     Structure types go with the data variables: a type the plugin defined is
-    removed when it is unchanged and nothing uses it any more.
+    removed when it is unchanged and nothing uses it any more.  ``cancelled``
+    is polled every :data:`_CANCEL_POLL` items; when it returns true the work
+    stops, ``summary.cancelled`` is set and everything not removed yet stays
+    in the annotation index, so that a later cleanup removes it.  Raises
+    ParseError for a state a newer version of the plugin wrote.
     """
     summary = ClearSummary()
     with _STATE_LOCK:
-        state = load_state(bv)
+        state = _load_for_update(bv)
         index = state.annotations
         summary.incomplete = index.incomplete
-        with _undo_group(bv):
+        data_done = function_done = vars_done = tags_done = 0
+        kept_vars: Tuple[Tuple[int, str], ...] = index.data_vars
+        kept_types: Tuple[Tuple[str, str], ...] = index.types
+        kept_tags: Tuple[int, ...] = index.tags
+
+        def stop(count: int) -> bool:
+            if _poll(cancelled, count):
+                summary.cancelled = True
+            return summary.cancelled
+
+        with undo_group(bv):
             for address in index.data:
+                if stop(data_done):
+                    break
                 existing = bv.get_comment_at(address)
                 stripped = strip_comment(existing)
                 if stripped != existing:
                     bv.set_comment_at(address, stripped)
                     summary.comments += 1
+                data_done += 1
             for start, address in index.function:
+                if stop(function_done):
+                    break
+                function_done += 1
                 func = bv.get_function_at(start)
                 if func is None:
                     continue
@@ -1006,10 +1136,11 @@ def clear_annotations(bv: Any, *, data_vars: bool = True, tags: bool = True) -> 
                 if stripped != existing:
                     func.set_comment_at(address, stripped)
                     summary.comments += 1
-            kept_vars: Tuple[Tuple[int, str], ...] = index.data_vars
-            kept_types: Tuple[Tuple[str, str], ...] = index.types
-            if data_vars:
+            if data_vars and not summary.cancelled:
                 for address, type_text in index.data_vars:
+                    if stop(vars_done):
+                        break
+                    vars_done += 1
                     var = bv.get_data_var_at(address)
                     if var is None:
                         continue
@@ -1018,20 +1149,30 @@ def clear_annotations(bv: Any, *, data_vars: bool = True, tags: bool = True) -> 
                         continue
                     bv.undefine_user_data_var(address)
                     summary.data_vars += 1
-                kept_vars = ()
-                vanished = [address for address, _type_text in index.data_vars if bv.get_data_var_at(address) is None]
-                kept_types = _remove_types(bv, index.types, vanished, summary)
-            kept_tags: Tuple[int, ...] = index.tags
-            if tags:
+                kept_vars = index.data_vars[vars_done:]
+                if not summary.cancelled:
+                    vanished = [address for address, _type_text in index.data_vars
+                                if bv.get_data_var_at(address) is None]
+                    kept_types = _remove_types(bv, index.types, vanished, summary)
+            if tags and not summary.cancelled:
                 for address in index.tags:
+                    if stop(tags_done):
+                        break
+                    tags_done += 1
                     try:
                         bv.remove_user_data_tags_of_type(address, TAG_TYPE)
                         summary.tags += 1
                     except Exception as exc:
                         log("debug", f"tags at {address:#x} could not be removed: {exc}")
-                kept_tags = ()
-        save_state(bv, dataclasses.replace(state, annotations=AnnotationIndex((), (), kept_vars, kept_tags, (),
-                                                                              kept_types)))
+                kept_tags = index.tags[tags_done:]
+        if summary.cancelled:
+            data = index.data[data_done:]
+            remaining = set(data)
+            cleared = AnnotationIndex(data, index.function[function_done:], kept_vars, kept_tags,
+                                      tuple(a for a in index.scan if a in remaining), kept_types, index.incomplete)
+        else:
+            cleared = AnnotationIndex((), (), kept_vars, kept_tags, (), kept_types)
+        _write_state(bv, dataclasses.replace(state, annotations=cleared))
     return summary
 
 

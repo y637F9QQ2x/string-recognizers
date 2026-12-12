@@ -100,6 +100,18 @@ def test_csv_export_round_trips_through_the_csv_module():
     assert results_csv([]).count("\r\n") == 1
 
 
+def test_csv_export_neutralizes_spreadsheet_formulas():
+    values = ["=HYPERLINK(1)", "+1", "-v", "@SUM(1)", "\tTab", "\rCR", '=HYPERLINK("http://x/",A1)']
+    results = [RecognizedString("bstr", value, 0x1000 + 0x20 * i, 0x1010 + 0x20 * i, 0x1004 + 0x20 * i,
+                                0x1004 + 0x20 * i, 2 * len(value), "utf-16-le") for i, value in enumerate(values)]
+    rows = list(csv.DictReader(io.StringIO(results_csv(results), newline="")))
+    assert [row["text"] for row in rows] == ["'" + value for value in values]
+    assert all(not row[column].startswith(("=", "+", "@")) for row in rows for column in row if column != "text")
+    plain = list(csv.DictReader(io.StringIO(results_csv(_results()), newline="")))
+    assert [row["text"] for row in plain] == ['Comma, "quote"\nnewline', " padded "]  # ordinary text unchanged
+    assert json.loads(results_json(results))["results"][0]["text"] == "=HYPERLINK(1)"  # JSON keeps the text
+
+
 def test_json_export():
     document = json.loads(results_json(_results(), (("View", "a.exe"),)))
     assert document["info"] == {"View": "a.exe"}

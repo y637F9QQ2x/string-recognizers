@@ -116,9 +116,13 @@ def test_registered_actions_work_through_the_wrappers(unload):
     assert recognize["is_valid"](view, 0x1000) is True and recognize["is_valid"](view, None) is False
     decode = commands["String Recognizers\\Decode Selection..."]
     assert decode["is_valid"](view, 0x1000, 0) is False
+    # The wrapper logs a command's failure instead of raising into Binary Ninja.
+    assert recognize["action"](None, 0x1000) is None
+    assert any(entry[0] == "error" and "recognize_at_command failed" in entry[1] for entry in bn.LOG)
     clear = commands["String Recognizers\\Clear Annotations..."]
-    assert clear["action"](None) is None  # the wrapper logs the failure instead of raising into Binary Ninja
-    assert any(entry[0] == "error" and "clear_command failed" in entry[1] for entry in bn.LOG)
+    cleared = clear["action"](None)  # the background task catches and logs its own failures
+    assert cleared.finished and cleared.summary is None
+    assert any(entry[0] == "error" and "Clear Annotations failed" in entry[1] for entry in bn.LOG)
     scan = commands["String Recognizers\\Scan View"]
     task = scan["action"](None)  # the background task catches and logs its own failures
     assert task.finished and any(entry[0] == "error" and "Scan View failed" in entry[1] for entry in bn.LOG)

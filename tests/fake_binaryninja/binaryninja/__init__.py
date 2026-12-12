@@ -15,7 +15,8 @@ import re
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
-# --------------------------------------------------------------------------- enums (values copied from enums.py)
+# --------------------------------------------------------------------------- enums (names and values as the public
+# Binary Ninja Python API defines them, for the enums this stand-in models; interface values only, no API code)
 
 
 class SegmentFlag(enum.IntFlag):
@@ -423,7 +424,7 @@ class BackgroundTaskThread(BackgroundTask):
 
     def start(self) -> None:
         if self.started:
-            raise RuntimeError("Can not call run more than once per thread")
+            raise RuntimeError("this task was already started")
         self.started = True
         try:
             self.run()
@@ -711,7 +712,7 @@ class StringRecognizer:
 
     def register(self) -> None:
         if self.__class__.recognizer_name is None:
-            raise ValueError("Recognizer name is missing")
+            raise ValueError("the recognizer class needs a recognizer_name")
         self.__class__._registered_recognizers.append(self)
         RECOGNIZERS.append(self)
 
@@ -1075,7 +1076,7 @@ class BinaryView:
 
     def define_user_data_var(self, addr: int, var_type: Any, name: Optional[Any] = None) -> Optional[DataVariable]:
         if not isinstance(var_type, Type):
-            raise TypeError("var_type must be a Type")
+            raise TypeError("the data variable type has to be a Type object")
         var = DataVariable(self, addr, var_type, False)
         self.data_vars[addr] = var
         self.mutations.append(("data_var", addr))
@@ -1111,7 +1112,7 @@ class BinaryView:
                 name = source.split()[1]
             type_obj = UserStructureType(str(name), source)
         if name is None:
-            raise ValueError("name can only be None if named type is derived from string passed to type_obj")
+            raise ValueError("a type name is required unless type_obj is C source that names the type")
         self.types[str(name)] = type_obj
         self.mutations.append(("type", str(name)))
 
@@ -1188,7 +1189,7 @@ class BinaryView:
 
     def define_user_symbol(self, sym: Symbol) -> None:
         if not isinstance(sym, Symbol):
-            raise TypeError("sym must be a Symbol")
+            raise TypeError("the symbol has to be a Symbol object")
         self._symbols[sym.address] = sym
         self.mutations.append(("symbol", sym.address))
 
@@ -1219,7 +1220,7 @@ class BinaryView:
                        flags: Any = MetadataStoreFlag.MetadataStorePersistent | MetadataStoreFlag.MetadataStoreMarksAnalysisChanged,
                        isAuto: Optional[bool] = None) -> None:
         if not isinstance(md, (str, int, float, bytes, list, dict)):
-            raise TypeError("metadata must be a Metadata-compatible value")
+            raise TypeError("this value cannot be stored as metadata")
         self.metadata[key] = md
         self.mutations.append(("metadata", key))
 

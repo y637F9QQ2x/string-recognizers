@@ -1,6 +1,6 @@
 """Windows counted strings: ``UNICODE_STRING`` and ``ANSI_STRING`` (``STRING``).
 
-Layout (``ntdef.h``)::
+Layout (Microsoft's public documentation of ``UNICODE_STRING`` and ``STRING``)::
 
     USHORT Length          bytes of text, not counting any terminator
     USHORT MaximumLength   bytes allocated for Buffer
