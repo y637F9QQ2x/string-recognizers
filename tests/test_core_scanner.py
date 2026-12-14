@@ -498,7 +498,8 @@ def test_structures_sharing_a_rejected_buffer_read_it_once_per_kind():
     assert time.perf_counter() - started < 30  # an algorithmic bound; this took hours before
     assert outcome.results == () and not outcome.truncated and not outcome.cancelled
     assert memory.reads.count((_FAR, 2 * units)) == 2  # once as UNICODE_STRING, once as ANSI_STRING
-    assert memory.total == 2 * 2 * units
+    # per kind: the first bytes and the last byte (the probes), then the whole text
+    assert memory.total == 2 * (scanner_module._PROBE_BYTES + 1 + 2 * units)
 
 
 def test_std_strings_sharing_a_rejected_buffer_stay_within_the_budget():
@@ -563,7 +564,9 @@ def test_structures_rejected_before_their_text_is_judged_cost_no_budget(monkeypa
     memory = _CountingMemory(FlatMemory(text[:units + count].encode("utf-16-le"), _FAR))
     outcome = scan(data, base=BASE, config=COUNTED, memory=memory)
     assert outcome.results == () and not outcome.truncated and not outcome.follow_limited
-    assert memory.total == count * 2 * 2 * units  # 256 MiB read behind pointers, each buffer once per kind
+    # each buffer once per kind, and only its first bytes: they already hold a NUL (reading the 64 KiB each claims
+    # would be 256 MiB)
+    assert memory.reads == [(_FAR + 2 * k, scanner_module._PROBE_BYTES) for k in range(count) for _kind in "UA"]
     polls = []
     memory.reads.clear()
     scan(data, base=BASE, config=COUNTED, memory=memory, should_cancel=lambda: polls.append(1) or False)
@@ -651,7 +654,7 @@ def test_dense_pointer_table_into_code_is_scanned_in_full(monkeypatch):
     outcome = scan(data, base=_BASE32, config=config, memory=memory)
     assert not outcome.truncated and not outcome.follow_limited and not outcome.capped and not outcome.cancelled
     assert [(r.kind, r.anchor, r.value) for r in outcome.results] == expected
-    assert memory.total > scanner_module.MAX_SCAN_FOLLOWED_BYTES  # far more than the budget for judged text
+    assert memory.total > 4 * len(data)  # far more than the smallest budget for judged text
     # Nothing judged but the real strings: the smallest budget (four times the input, 640 KiB) is plenty.
     monkeypatch.setattr(scanner_module, "MAX_SCAN_FOLLOWED_BYTES", 1)
     assert scan(data, base=_BASE32, config=config) == outcome

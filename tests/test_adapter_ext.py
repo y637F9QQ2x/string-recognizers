@@ -425,3 +425,78 @@ def test_integer_types_are_offered_only_when_enabled():
     assert recognizer.is_valid_for_type(func, bn.Type.int(8)) is True
     assert recognizer.is_valid_for_type(func, bn.PointerType(bn.Type.char())) is True
     assert recognizer.is_valid_for_type(func, bn.Type.int(2)) is False
+
+
+# --------------------------------------------------------------------------- high-half (kernel) addresses
+
+KBASE = 0xFFFFF80000000000
+
+
+def _kernel_view():
+    image = Image(KBASE, 0x3000)
+    header, buffer = build_unicode_string("KernelString", buffer_address=KBASE + 0x2100)
+    image.put(KBASE + 0x2000, header).put(KBASE + 0x2100, buffer)
+    segments = [bn.Segment(KBASE, KBASE + 0x1000, RX), bn.Segment(KBASE + 0x1000, KBASE + 0x3000, R)]
+    return bn.BinaryView(image.bytes(), start=KBASE, segments=segments)
+
+
+def _signed64(value):
+    return value - (1 << 64) if value >= 1 << 63 else value
+
+
+def test_constant_pointer_in_the_high_half_arrives_signed_and_is_still_recognized():
+    view = _kernel_view()
+    recognizer = adapter.make_hlil_recognizer(lambda v: True, lambda v: ScanConfig(ptrsize=8), lambda v: False)
+    instr = bn.HighLevelILInstruction(bn.HighLevelILFunction(view))
+    val = _signed64(KBASE + 0x2000)  # the core passes recognizeConstantPointer's val as a c_longlong
+    assert val < 0
+    derived = recognizer.recognize_constant_pointer(instr, bn.PointerType(bn.Type.void()), val)
+    assert derived is not None and derived.value == b"KernelString"
+    assert derived.custom_type.string_prefix == "us"
+
+
+def test_operand_targets_masks_signed_high_half_constants():
+    view = _kernel_view()
+    func = view.add_fake_function(KBASE, KBASE + 0x100)
+    func.constants[KBASE + 4] = [bn.ConstantReference(_signed64(KBASE + 0x2000), 8, True, False),
+                                 bn.ConstantReference(0, 8, False, False)]
+    assert adapter.operand_targets(view, KBASE + 4) == [KBASE + 0x2000]
+
+
+# --------------------------------------------------------------------------- window boundaries
+
+
+def test_a_prefix_candidate_of_the_next_window_does_not_suppress_its_own_strings():
+    """Q (Delphi) ends 16 bytes before the boundary; R (a BSTR whose length prefix is Q's last character and
+    terminator) starts in the 32-byte prefix of the next window and is dropped for Q; S (a BSTR whose prefix is
+    R's last character and terminator) overlaps only R and must be kept, as one scan of the whole data keeps it."""
+    from string_recognizers.core import delphi
+    chunk = 0x1000
+    data = bytearray(3 * chunk)
+    blob, _ = delphi.build_unicode_string("Hello World Text Q@")
+    qend = chunk - 16
+    data[qend - len(blob):qend] = blob
+    r_at = qend - 4
+    assert data[r_at:r_at + 4] == b"@\x00\x00\x00"
+    data[r_at + 4:r_at + 68] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdeP".encode("utf-16-le")
+    s_at = r_at + 66
+    assert data[s_at:s_at + 4] == b"P\x00\x00\x00"
+    data[s_at + 4:s_at + 84] = "The real string S that must be reported!".encode("utf-16-le")
+    config = ScanConfig(bstr=True, windows_structs=False, delphi_rtti=False)
+    whole = adapter.scan(bytes(data), base=BASE, config=config).results
+    view = bn.BinaryView(bytes(data), start=BASE)
+    windowed = adapter.scan_view(view, config, [(BASE, BASE + len(data))], max_bytes=1 << 30, chunk=chunk)
+    assert [(r.kind, r.start) for r in whole] == [("delphi-unicode", BASE + qend - len(blob)), ("bstr", BASE + s_at)]
+    assert [(r.kind, r.start, r.value) for r in windowed.results] == [(r.kind, r.start, r.value) for r in whole]
+    assert not windowed.truncated
+
+
+def test_scan_view_reports_a_work_limited_window(monkeypatch):
+    block = b"\xff\x7f" + b"A\x00" * 4 + b"\x01\x00"
+    data = block * (0x20000 // len(block))
+    monkeypatch.setattr(adapter.core_scanner, "MAX_SCAN_REJECTED_BYTES", 1 << 16)
+    monkeypatch.setattr(adapter.core_scanner, "_REJECTED_FACTOR", 0)
+    view = bn.BinaryView(data, start=BASE)
+    config = ScanConfig(prefixed_chains=True, delphi=False, windows_structs=False)
+    outcome = adapter.scan_view(view, config, [(BASE, BASE + len(data))], max_bytes=1 << 30, chunk=0x10000)
+    assert outcome.work_limited and outcome.truncated and not outcome.capped and not outcome.follow_limited

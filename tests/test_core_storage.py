@@ -137,3 +137,32 @@ def test_annotation_cap_applies_to_both_lists_together(monkeypatch):
     text = json.dumps({"format": FORMAT, "version": 1, "annotations": {"data": [1, 2], "function": [[1, 2]]}})
     with pytest.raises(ParseError, match="more than 2"):
         storage.load_state(text)
+
+
+def test_an_annotation_index_over_its_character_cap_is_rejected_on_load(monkeypatch):
+    index = AnnotationIndex((0x100C,), data_vars=tuple((0x10000000 + i, "T" * 256) for i in range(64)))
+    text = dump_state(State((), index, (("View", "a.exe"),)))
+    assert load_state(text).annotations == index
+    # A crafted or corrupt document can hold more than dump_state could ever store again; loading it must fail
+    # (callers then start from an empty state) instead of making every later dump_state raise ValueError.
+    monkeypatch.setattr(storage, "MAX_ANNOTATION_CHARS", storage.annotation_chars(index) - 1)
+    with pytest.raises(ParseError, match="annotation index"):
+        load_state(text)
+
+
+@pytest.mark.parametrize("where", ["value", "info", "detail", "data_var"])
+def test_lone_surrogates_are_rejected_on_load(where):
+    state = State((make(),), AnnotationIndex((0x100C,), data_vars=((0x2000, "int32_t"),)), (("View", "a.exe"),))
+    document = json.loads(dump_state(state))
+    if where == "value":
+        document["results"][0]["value"] = "abc\ud800"
+    elif where == "info":
+        document["info"][0][1] = "x\udfff"
+    elif where == "detail":
+        document["results"][0]["details"][0] = ["note", "y\ud800"]
+    else:
+        document["annotations"]["data_vars"][0][1] = "int\ud800"
+    text = json.dumps(document)  # ensure_ascii spells the surrogate as a \ud800 escape
+    assert r"\ud" in text
+    with pytest.raises(ParseError, match="not valid Unicode text"):
+        load_state(text)

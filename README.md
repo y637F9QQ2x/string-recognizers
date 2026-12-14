@@ -133,7 +133,14 @@ other searches (Delphi literals, `BSTR`s, `ShortString`s, chains), and the
 report adds a `Pointers` line, separate from the `Results` line of the result
 limit. `UNICODE_STRING` / `ANSI_STRING` structures that share a buffer have it
 read and checked once (as UTF-16 text and, if that fails, as ANSI text). The
-report says when a limit was reached.
+`UNICODE_STRING` / `ANSI_STRING`, `BSTR` and chain searches each also have a
+budget of 256 MiB per window (or 64 times the window size, if that is more)
+for text they read and decode in full but do not keep. A `UNICODE_STRING`,
+`ANSI_STRING` or `BSTR` text whose first 64 bytes already hold a NUL character
+or are not valid in its encoding is rejected from those bytes alone and does
+not count. A search that reaches the budget stops in that window while the
+other searches still run, and the report adds a `Work` line. The report says
+when a limit was reached.
 
 `Recognize String at Address` also accepts heap strings (Delphi `refCnt` >= 0),
 strings with a single character, and a cursor placed on a Delphi or Free Pascal

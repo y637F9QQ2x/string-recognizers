@@ -318,3 +318,59 @@ def test_stack_string_recovery_can_be_cancelled_between_blocks():
     assert recover_stack_strings(writes, should_cancel=lambda: True) == ()
     plain = [StackWrite(-0x40 + i, b"abcdefgh\x00"[i:i + 4], 0x10 + i) for i in range(0, 9, 4)]
     assert [s.value for s in recover_stack_strings(plain, should_cancel=lambda: False)] == ["abcdefgh"]
+
+
+def _direct(ops, data):
+    out = bytearray()
+    for i, b in enumerate(data):
+        for name, k in ops:
+            b = stackstring._apply(name, k, b, i)
+        out.append(b)
+    return bytes(out)
+
+
+def test_residue_tables_only_when_cheaper_than_the_bytes(monkeypatch):
+    rng = random.Random(7)
+    ops = [("xor_key", tuple(range(1, 16))), ("xor_index", 1)] + [("add", 1)] * 62  # period lcm(15, 256) = 3840
+    data = bytes(rng.randrange(256) for _ in range(65537))
+    tables = []
+    real_table = stackstring._table
+    monkeypatch.setattr(stackstring, "_table", lambda o, i: tables.append(i) or real_table(o, i))
+    assert decode_bytes(ops, data) == _direct(ops, data)
+    assert len(tables) <= 2  # the fused add run only: 3840 * 256 table entries would exceed the 65537 bytes
+    tables.clear()
+    small = [("xor_index", 3), ("add", 5), ("rol", 3)]  # period 256: tables pay off above 64 KiB
+    big = bytes(rng.randrange(256) for _ in range(70000))
+    assert decode_bytes(small, big) == _direct(small, big)
+    assert len(tables) == 257  # the fused (add, rol) table and one per residue
+
+
+def test_index_free_runs_are_fused(monkeypatch):
+    ops = [("xor_index", 1), ("xor_key", tuple(range(1, 256)))] + [("add", 1)] * 62
+    data = bytes(range(256)) * 4
+    expected = _direct(ops, data)
+    calls = []
+    real_apply = stackstring._apply
+    monkeypatch.setattr(stackstring, "_apply", lambda *a: calls.append(a[0]) or real_apply(*a))
+    assert decode_bytes(ops, data) == expected
+    assert calls.count("add") == 62 * 256  # once per table entry, not once per byte and operation
+    assert len(calls) == 62 * 256 + 2 * len(data)
+
+
+@pytest.mark.parametrize("ops, size", [
+    ([("xor_index", 1), ("add", 3)], 200000),  # residue tables
+    ([("xor_key", tuple(range(1, 30))), ("xor_index", 0)], 200000),  # byte by byte (period above the limit)
+    ([("xor16", 1), ("add", 1)], 1000),  # a word operation
+])
+def test_decode_bytes_polls_cancellation(ops, size):
+    data = bytes(size)
+    polls = []
+
+    def cancel():
+        polls.append(1)
+        return True
+
+    with pytest.raises(stackstring.DecodeCancelled):
+        decode_bytes(ops, data, should_cancel=cancel)
+    assert polls == [1]
+    assert decode_bytes(ops, data, should_cancel=lambda: False) == decode_bytes(ops, data)

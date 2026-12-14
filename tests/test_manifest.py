@@ -93,7 +93,7 @@ def test_name_and_description(manifest):
 
 
 def test_version(manifest):
-    assert VERSION_RE.match(manifest["version"]) and manifest["version"] == "1.0.2"
+    assert VERSION_RE.match(manifest["version"]) and manifest["version"] == "1.0.3"
     from string_recognizers import __version__
 
     assert __version__ == manifest["version"]

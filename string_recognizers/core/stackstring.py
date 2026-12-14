@@ -63,6 +63,7 @@ from .reader import MAX_ADDRESS, BytesLike, as_bytes, check_int
 from .scoring import DEFAULT_MAX_SCRIPTS, DEFAULT_MIN_PRINTABLE_RATIO, is_plausible_text, is_printable_char
 
 __all__ = [
+    "DecodeCancelled",
     "DEFAULT_ENCODINGS",
     "DIRECTIVES",
     "GUESS_SAMPLE_BYTES",
@@ -140,9 +141,15 @@ _INVERSE = MappingProxyType({
 MAX_OPS = 64
 MAX_DECODE_BYTES = 16 * 1024 * 1024
 MAX_DSL_CHARS = 4096
-#: Up to this many bytes, index-dependent loops run byte by byte; longer inputs use per-residue lookup tables.
+#: Up to this many bytes, index-dependent loops run byte by byte; longer inputs use per-residue lookup tables
+#: when building them (256 entries for each index in the period) is less work than the bytes themselves.
 DIRECT_LIMIT = 65536
 _MAX_TABLE_PERIOD = 4096
+#: Bytes (or residue tables) decoded between two polls of ``should_cancel``.
+_CANCEL_BYTES = 65536
+_CANCEL_TABLES = 64
+#: Pseudo-operation of :func:`_fuse`: a run of index-free operations as one 256-byte lookup table.
+_LOOKUP = "lookup"
 MAX_WRITES = 65536
 MAX_WRITE_BYTES = 64
 MAX_STACK_BYTES = 1 << 20
@@ -255,9 +262,30 @@ def _table(ops: Sequence[Op], index: int) -> bytes:
     for value in range(256):
         b = value
         for name, k in ops:
-            b = _apply(name, k, b, index)
+            b = k[b] if name == _LOOKUP else _apply(name, k, b, index)  # type: ignore[index]
         out[value] = b
     return bytes(out)
+
+
+def _fuse(ops: Sequence[Op]) -> List[Op]:
+    """``ops`` with every run of index-free operations replaced by one :data:`_LOOKUP` table (same result)."""
+    steps: List[Op] = []
+    run: List[Op] = []
+    for op in ops:
+        if op[0] in _INDEXED or op[0] in KEY_OPCODES:
+            if run:
+                steps.append((_LOOKUP, _table(run, 0)) if len(run) > 1 else run[0])
+                run = []
+            steps.append(op)
+        else:
+            run.append(op)
+    if run:
+        steps.append((_LOOKUP, _table(run, 0)) if len(run) > 1 else run[0])
+    return steps
+
+
+class DecodeCancelled(Exception):
+    """Raised by :func:`decode_bytes` when its ``should_cancel`` returns True."""
 
 
 def _gcd(a: int, b: int) -> int:
@@ -275,23 +303,28 @@ def _period(ops: Sequence[Op]) -> int:
     return period
 
 
-def _run_bytes(ops: Sequence[Op], data: bytes) -> bytes:
+def _run_bytes(ops: Sequence[Op], data: bytes, cancel: Callable[[], bool]) -> bytes:
     """Byte-local operations, fused into one pass."""
     if not ops:
         return data
     period = _period(ops)
     if period == 1:
         return data.translate(_table(ops, 0))
+    steps = _fuse(ops)
     out = bytearray(len(data))
-    if len(data) <= DIRECT_LIMIT or period > _MAX_TABLE_PERIOD:
+    if len(data) <= DIRECT_LIMIT or period > _MAX_TABLE_PERIOD or 256 * period >= len(data):
         for i, b in enumerate(data):
-            for name, k in ops:
-                b = _apply(name, k, b, i)
+            if not i % _CANCEL_BYTES and i and cancel():
+                raise DecodeCancelled
+            for name, k in steps:
+                b = k[b] if name == _LOOKUP else _apply(name, k, b, i)  # type: ignore[index]
             out[i] = b
         return bytes(out)
     # Index-dependent operations only see i modulo the period: decode each residue class with one table.
     for residue in range(period):
-        out[residue::period] = data[residue::period].translate(_table(ops, residue))
+        if not residue % _CANCEL_TABLES and residue and cancel():
+            raise DecodeCancelled
+        out[residue::period] = data[residue::period].translate(_table(steps, residue))
     return bytes(out)
 
 
@@ -320,19 +353,25 @@ def _run_stream(name: str, k: int, data: bytes) -> bytes:
     return bytes(out)
 
 
-def _transform(body: Sequence[Op], data: bytes) -> bytes:
+def _transform(body: Sequence[Op], data: bytes, cancel: Callable[[], bool]) -> bytes:
     pending: List[Op] = []
     for name, k in body:
         if name in _WORD or name in _STREAM:
-            data = _run_bytes(pending, data)
+            data = _run_bytes(pending, data, cancel)
             pending = []
+            if cancel():
+                raise DecodeCancelled
             data = _run_words(name, k, data) if name in _WORD else _run_stream(name, k, data)  # type: ignore[arg-type]
         else:
             pending.append((name, k))
-    return _run_bytes(pending, data)
+    return _run_bytes(pending, data, cancel)
 
 
-def _run(ops: Sequence[Op], data: bytes) -> bytes:
+def _never() -> bool:
+    return False
+
+
+def _run(ops: Sequence[Op], data: bytes, cancel: Callable[[], bool] = _never) -> bytes:
     body = [op for op in ops if op[0] not in DIRECTIVES]
     if not body:
         return data
@@ -340,14 +379,21 @@ def _run(ops: Sequence[Op], data: bytes) -> bytes:
     skip = int(options.get("skip", 0))  # type: ignore[arg-type]
     head, tail = data[:skip], data[skip:]
     if "per_string" not in options:
-        return head + _transform(body, tail)
+        return head + _transform(body, tail, cancel)
     pieces = _NUL_RUNS.split(tail)  # text, NUL run, text, ...: the odd items are the NUL runs
-    return head + b"".join(piece if index % 2 else _transform(body, piece) for index, piece in enumerate(pieces))
+    return head + b"".join(piece if index % 2 else _transform(body, piece, cancel)
+                           for index, piece in enumerate(pieces))
 
 
-def decode_bytes(opcodes: Sequence[Tuple[str, Operand]], data: BytesLike) -> bytes:
-    """Apply ``opcodes`` to ``data``; raise :class:`ParseError` for bad opcodes or oversized data."""
-    return _run(compile_opcodes(opcodes), as_bytes(data, limit=MAX_DECODE_BYTES, what="encoded data"))
+def decode_bytes(opcodes: Sequence[Tuple[str, Operand]], data: BytesLike, *,
+                 should_cancel: Optional[Callable[[], bool]] = None) -> bytes:
+    """Apply ``opcodes`` to ``data``; raise :class:`ParseError` for bad opcodes or oversized data.
+
+    ``should_cancel`` is polled while decoding; when it returns True,
+    :class:`DecodeCancelled` is raised.
+    """
+    return _run(compile_opcodes(opcodes), as_bytes(data, limit=MAX_DECODE_BYTES, what="encoded data"),
+                should_cancel if should_cancel is not None else _never)
 
 
 def evaluate_decode_loop(opcodes: Sequence[Tuple[str, Operand]], initial_data: BytesLike) -> Optional[bytes]:

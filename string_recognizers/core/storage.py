@@ -319,6 +319,10 @@ def _int(value: Any, what: str, lo: int = 0, hi: int = MAX_ADDRESS) -> int:
 def _str(value: Any, what: str, limit: int) -> str:
     if not isinstance(value, str) or len(value) > limit:
         raise _fail(f"{what} must be a string of at most {limit} characters")
+    try:  # JSON escapes can spell lone surrogates, which no export or report could encode
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _fail(f"{what} is not valid Unicode text") from None
     return value
 
 
@@ -399,8 +403,11 @@ def _load_annotations(raw: Any) -> AnnotationIndex:
     if len(data) + len(pairs) + len(variables) + len(tags) + len(types) > MAX_ANNOTATIONS:
         raise _fail(f"more than {MAX_ANNOTATIONS} annotated addresses")
     # The scan list is a subset of the commented addresses (documents of older versions did not enforce it).
-    return AnnotationIndex(data, tuple(sorted(pairs)), tuple(sorted(variables.items())), tags,
-                           tuple(sorted(scan.intersection(data))), tuple(sorted(types.items())), incomplete)
+    index = AnnotationIndex(data, tuple(sorted(pairs)), tuple(sorted(variables.items())), tags,
+                            tuple(sorted(scan.intersection(data))), tuple(sorted(types.items())), incomplete)
+    if annotation_chars(index) > MAX_ANNOTATION_CHARS:  # dump_state could never store it again
+        raise _fail(f"the annotation index takes more than {MAX_ANNOTATION_CHARS} characters")
+    return index
 
 
 def load_state(text: Any) -> State:

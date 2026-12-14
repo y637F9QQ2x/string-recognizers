@@ -23,8 +23,8 @@ from .core.report import (auto_decoded_markdown, decoded_markdown, escape_text, 
                           iter_results_json, md_escape, recognition_markdown, results_markdown, results_plaintext,
                           stack_markdown)
 from .core.scanner import ScanConfig, resolve_overlaps
-from .core.stackstring import (DecodedString, Op, StackString, decode_bytes, extract_strings, format_opcodes,
-                               operation_names, parse_opcodes, rank_decodings, recover_stack_strings,
+from .core.stackstring import (DecodeCancelled, DecodedString, Op, StackString, decode_bytes, extract_strings,
+                               format_opcodes, operation_names, parse_opcodes, rank_decodings, recover_stack_strings,
                                recover_stack_strings_auto)
 from .core.storage import MAX_STORED_VALUE_CHARS
 
@@ -667,6 +667,10 @@ class ScanTask(bn.BackgroundTaskThread):
             info += (("Pointers", "not all followed: some windows reached the budget for reads behind pointers, so "
                                   "strings found only through pointers there (UNICODE_STRING / ANSI_STRING, "
                                   "std::string, RTTI names) may be missing"),)
+        if outcome.work_limited:
+            info += (("Work", "limited: in some windows the UNICODE_STRING / ANSI_STRING, BSTR or length-prefix "
+                              "chain search rejected its budget of text and stopped, so strings of those kinds may "
+                              "be missing there"),)
         if newer:
             adapter.log("warn", adapter.NEWER_STATE_TEXT)
             _notify(f"{adapter.NEWER_STATE_TEXT} The scan result was not stored.")
@@ -1150,7 +1154,12 @@ class DecodeTask(bn.BackgroundTaskThread):
         else:
             ops = self.ops
         operations = format_opcodes(ops)
-        decoded = decode_bytes(ops, data)
+        try:
+            decoded = decode_bytes(ops, data, should_cancel=lambda: bool(self.cancelled))
+        except DecodeCancelled:
+            decoded = b""
+        if self._stopped():
+            return
         strings = extract_strings(decoded, min_length=options.min_length,
                                   min_printable_ratio=options.min_printable_ratio)
         if self._stopped():

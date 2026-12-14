@@ -474,3 +474,44 @@ def test_follow_limited_scan_is_reported_apart_from_the_result_cap(settings, mon
     task = plugin.scan_view_command(view)
     assert not task.outcome.truncated and "\\BaseNamedObjects\\Mutex" in [r.value for r in task.results]
     assert "Pointers" not in dict(adapter.load_state(view).info)
+
+
+def test_work_limited_scan_is_reported_apart_from_the_other_limits(settings, monkeypatch):
+    real = adapter.scan_view
+
+    def limited(*args, **kwargs):
+        outcome = real(*args, **kwargs)
+        outcome.work_limited = True  # as when a window's BSTR or chain pass reached its rejected-text budget
+        return outcome
+
+    monkeypatch.setattr(adapter, "scan_view", limited)
+    view = make_view()
+    task = plugin.scan_view_command(view)
+    assert task.outcome.work_limited and task.outcome.truncated and not task.outcome.capped
+    state = adapter.load_state(view)
+    info = dict(state.info)
+    assert info["Work"].startswith("limited") and "Results" not in info and "Pointers" not in info
+    assert state.truncated
+    monkeypatch.undo()
+    plugin.scan_view_command(view)
+    assert "Work" not in dict(adapter.load_state(view).info)
+
+
+def test_decode_range_command_stops_when_cancelled_while_decoding(settings, monkeypatch):
+    view = make_view()
+    secret = encode_bytes([("xor_index", 0x10)], b"http://example.invalid/payload\x00")
+    view.write(DATA + 0x800, secret)
+    seen = []
+
+    def decode(ops, data, *, should_cancel=None):
+        seen.append(should_cancel)
+        task.cancelled = True  # the user pressed Cancel while the bytes were being decoded
+        assert should_cancel is not None and should_cancel()
+        raise plugin.DecodeCancelled
+
+    monkeypatch.setattr(plugin, "decode_bytes", decode)
+    task = plugin.DecodeTask(view, DATA + 0x800, len(secret), plugin.Options.from_settings(view),
+                             [("xor_index", 0x10)])
+    task.run()
+    assert seen and not task.strings and DATA + 0x800 not in view.comments
+    assert any("was cancelled" in entry[1] for entry in bn.LOG)

@@ -324,10 +324,13 @@ class ViewScan:
     cancelled: bool = False
     # A window reached its budget for reads behind pointers and followed no more of them (the other passes ran).
     follow_limited: bool = False
+    # A window's UNICODE_STRING / ANSI_STRING, BSTR or chain pass reached its budget for text it rejected and
+    # stopped (the other passes ran).
+    work_limited: bool = False
 
     @property
     def truncated(self) -> bool:
-        return self.limited or self.capped or self.follow_limited
+        return self.limited or self.capped or self.follow_limited or self.work_limited
 
 
 def _read_window(memory: ViewMemory, address: int, length: int) -> bytes:
@@ -352,7 +355,14 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
     The scan stops (``capped``) once it kept more than twice ``max_results``
     results or more than ``scanner.MAX_SCAN_CHARS`` characters of text.  A
     window that reaches its budget for reads behind pointers stops following
-    them, runs its other passes and sets ``follow_limited``; the scan goes on.
+    them, runs its other passes and sets ``follow_limited``; one whose
+    ``UNICODE_STRING`` / ``ANSI_STRING``, BSTR or chain pass reaches its
+    budget for rejected text sets ``work_limited``.
+
+    Each window keeps the candidates found through structures in its own
+    part of the view and resolves their overlaps together with the results
+    already kept that reach into it, so a candidate of the 32-byte prefix
+    (which belongs to the window before) cannot suppress one of its own.
     """
     memory = ViewMemory(bv)
     is_cancelled = cancelled if cancelled is not None else (lambda: False)
@@ -364,12 +374,12 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
     found: List[RecognizedString] = []
     chars = 0
     done = 0
-    limited = capped = full = followed = False
+    limited = capped = full = followed = worked = False
     for start, end in ranges:
         pos = start
         while pos < end:
             if is_cancelled():
-                return ViewScan(resolve_overlaps(found), done, total, limited, capped, True, followed)
+                return ViewScan(resolve_overlaps(found), done, total, limited, capped, True, followed, worked)
             if done >= max_bytes:
                 limited = True
                 break
@@ -378,18 +388,22 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
             window_end = min(end, keep_end + config.max_string_bytes + _WINDOW_PREFIX)
             data = _read_window(memory, window_start, window_end - window_start)
             outcome = scan(data, base=window_start, config=config, memory=memory, should_cancel=is_cancelled,
-                           pointer_range=bounds)
-            # A result belongs to the window that holds the structure it was found through.
-            kept = [r for r in outcome.results if pos <= result_origin(r) < keep_end]
+                           pointer_range=bounds, raw=True)
+            # A candidate belongs to the window that holds the structure it was found through.
+            own = [r for r in outcome.results if pos <= result_origin(r) < keep_end]
+            mine = {id(r) for r in own}
+            carried = [r for r in found if max(r.end, r.start + 1) > window_start]
+            kept = [r for r in resolve_overlaps(carried + own) if id(r) in mine]
             found.extend(kept)
             chars += sum(len(r.value) for r in kept)
-            capped = capped or outcome.capped
+            capped = capped or outcome.capped or len(kept) > config.max_results
             followed = followed or outcome.follow_limited
+            worked = worked or outcome.work_limited
             done += keep_end - pos
             if progress is not None:
                 progress(done, total)
             if outcome.cancelled:
-                return ViewScan(resolve_overlaps(found), done, total, limited, capped, True, followed)
+                return ViewScan(resolve_overlaps(found), done, total, limited, capped, True, followed, worked)
             pos = keep_end
             if len(found) > 2 * config.max_results or chars > core_scanner.MAX_SCAN_CHARS:
                 capped = full = True
@@ -400,7 +414,7 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
     if len(results) > config.max_results:
         results = results[:config.max_results]
         capped = True
-    return ViewScan(results, done, total, limited, capped, False, followed)
+    return ViewScan(results, done, total, limited, capped, False, followed, worked)
 
 
 def string_table_results(bv: Any, config: ScanConfig) -> List[RecognizedString]:
@@ -461,9 +475,13 @@ def operand_targets(bv: Any, address: int) -> List[int]:
             references = func.get_constants_referenced_by(address)
         except Exception:
             continue
+        mask = (1 << (8 * pointer_size(bv))) - 1
         for reference in references:
             value = getattr(reference, "value", None)
-            if isinstance(value, int) and not isinstance(value, bool) and value > 0 and value not in targets:
+            if not isinstance(value, int) or isinstance(value, bool):
+                continue
+            value &= mask  # BNConstantReference.value is a signed c_longlong: high-half addresses arrive negative
+            if value and value not in targets:
                 targets.append(value)
     return targets
 
@@ -1270,7 +1288,8 @@ def make_hlil_recognizer(enabled: Callable[[Any], bool], config_for: Callable[[A
             config = config_for(view)
             if _is_oem_pointer(type):
                 config = dataclasses.replace(config, ansi_encoding=config.oem_encoding)
-            result = pointer_string(view, val, config, short_strings_for(view))
+            address = val & ((1 << (8 * pointer_size(view))) - 1)  # val is a signed c_longlong in the core API
+            result = pointer_string(view, address, config, short_strings_for(view))
             return None if result is None else _derived(result, custom_types)
 
         def recognize_constant(self, instr: Any, type: Any, val: int) -> Optional[Any]:  # noqa: A002
