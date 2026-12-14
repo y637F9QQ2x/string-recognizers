@@ -93,7 +93,7 @@ def test_name_and_description(manifest):
 
 
 def test_version(manifest):
-    assert VERSION_RE.match(manifest["version"]) and manifest["version"] == "1.0.1"
+    assert VERSION_RE.match(manifest["version"]) and manifest["version"] == "1.0.2"
     from string_recognizers import __version__
 
     assert __version__ == manifest["version"]
@@ -160,8 +160,10 @@ def test_readme_sections_and_prior_art():
         assert heading in headings, heading
     prior_art = readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0]
     for credited in ("FLOSS", "Mandiant", "Apache-2.0", "IDR", "crypto2011", "DelphiHelper", "ESET", "BSD 2-Clause",
-                     "Dhrake", "huettenhain", "no license stated", "Delphi Ninja", "ImNotAVirus", "BinjaDelphiMapper",
-                     "CTM1", "(MIT)", "StringRecognizer", "Vector 35"):
+                     "Dhrake", "huettenhain", "no license stated", "Delphinja", "Jordan Wiens", "Delphi VMT Analyzer",
+                     "ImNotAVirus", "Delphi Mapper", "BinjaDelphiMapper", "Claudio Teixeira", "CTM1", "(MIT)",
+                     "StringRecognizer", "Vector 35", "analysis.outlining.builtins", "core.module.stringsAnalysis",
+                     "encoded_strings.py", "String Decoder"):
         assert credited in " ".join(prior_art.split()), credited
     flat = " ".join(prior_art.split())
     assert "No code from these projects is used; this implementation follows the public" in flat
@@ -169,6 +171,9 @@ def test_readme_sections_and_prior_art():
     # Credit, not comparison: no claim of being first, best or better than the projects credited.
     words = set(re.findall(r"[a-z]+", prior_art.lower()))
     assert not words & {"first", "best", "better", "faster", "superior", "unlike", "outperforms"}
+    # The StringRecognizer API exists since Binary Ninja 5.2; the README must not date it to 6.0.
+    assert "(6.0 and later)" not in readme
+    assert "available since Binary Ninja 5.2" in " ".join(readme.split())
     development = readme.split("\n## Development\n", 1)[1].split("\n## ", 1)[0]
     assert "coverage run -m pytest" in development and "coverage report" in development
     assert "`BN_PYTHON_API`" in development

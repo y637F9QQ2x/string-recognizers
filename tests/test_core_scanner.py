@@ -1,5 +1,6 @@
 import random
 import struct
+import time
 
 import pytest
 
@@ -8,13 +9,15 @@ from _fixtures import (BSTR_HELLO, DELPHI_ANSI_SET_X64, DELPHI_UNICODE_FALSE_X64
 from string_recognizers.core import scanner as scanner_module
 from string_recognizers.core.bstr import build_bstr
 from string_recognizers.core.delphi import build_ansi_string, build_fpc_string, build_unicode_string
+from string_recognizers.core.errors import ParseError
 from string_recognizers.core.models import RecognizedString
 from string_recognizers.core.reader import FlatMemory
-from string_recognizers.core.scanner import (PRIORITY, ScanConfig, recognize_at, recognize_pointer, resolve_overlaps,
-                                             scan)
+from string_recognizers.core.scanner import (PRIORITY, ScanConfig, misread_ascii, recognize_at, recognize_pointer,
+                                             resolve_overlaps, scan)
 from string_recognizers.core.stdstring import build_std_string
 from string_recognizers.core.winstructs import build_ansi_string as build_counted_ansi
 from string_recognizers.core.winstructs import build_unicode_string as build_counted_unicode
+from string_recognizers.core.winstructs import read_ansi_string, read_unicode_string
 
 BASE = 0x400000
 
@@ -426,3 +429,332 @@ def test_resolve_overlaps_matches_a_brute_force_reference():
             results.append(RecognizedString(rng.choice(PRIORITY), rng.choice("ab"), start, start + rng.randint(0, 24),
                                             start, start, 1, "utf-8"))
         assert resolve_overlaps(results) == reference(results)
+
+
+# --------------------------------------------------------------------------- work behind pointers is bounded
+
+
+class _CountingMemory:
+    """A Memory that records every read."""
+
+    def __init__(self, memory):
+        self.memory = memory
+        self.reads = []
+
+    def read(self, address, length):
+        self.reads.append((address, length))
+        return self.memory.read(address, length)
+
+    @property
+    def total(self):
+        return sum(length for _address, length in self.reads)
+
+
+# Cyrillic, Greek and Armenian letters: printable UTF-16LE text without NUL bytes that mixes three writing systems,
+# so it is rejected, and whose bytes are no plausible ANSI text either.
+_THREE_SCRIPTS = "".join(chr(c) for c in [*range(0x0410, 0x0430), *range(0x03B1, 0x03C9), *range(0x0561, 0x0586)])
+_FAR = 0x7FF000000000  # where the hostile buffers live (outside the scanned data)
+
+
+def _three_script_text(units):
+    text = (_THREE_SCRIPTS * (units // len(_THREE_SCRIPTS) + 1))[:units]
+    assert not ScanConfig().plausible(text)
+    return text
+
+
+def _counted_headers(count, units, buffer_at, step):
+    """``count`` UNICODE_STRINGs (Length = MaximumLength = 2 * units) pointing at ``buffer_at + step * k``."""
+    return b"".join(struct.pack("<HHIQ", 2 * units, 2 * units, 0, buffer_at + step * k) for k in range(count))
+
+
+def _std_objects(count, units, buffer_at):
+    """``count`` MSVC heap std::string objects of ``units`` 2-byte UTF-8 characters, all pointing at one buffer."""
+    obj, heap = build_std_string(_three_script_text(units), "x64", "msvc", address=BASE, heap_address=buffer_at)
+    return obj * count, heap
+
+
+def _hostile(config, count=2048):
+    """Hostile input for ``config`` and a counting Memory holding what its pointers point at."""
+    if config.std_strings:
+        data, heap = _std_objects(count, 0x7F80, _FAR)
+        return data, _CountingMemory(FlatMemory(heap, _FAR))
+    # Every structure points at its own place in one long text: no buffer is judged twice.
+    units = 0x7FFF
+    data = _counted_headers(count, units, _FAR, 2)
+    return data, _CountingMemory(FlatMemory(_three_script_text(units + count).encode("utf-16-le"), _FAR))
+
+
+COUNTED = ScanConfig(delphi=False)
+STD = ScanConfig(delphi=False, windows_structs=False, std_strings=True)
+
+
+def test_structures_sharing_a_rejected_buffer_read_it_once_per_kind():
+    count, units = 4096, 0x7FFF
+    headers = _counted_headers(count, units, _FAR, 0)
+    memory = _CountingMemory(FlatMemory(_three_script_text(units).encode("utf-16-le"), _FAR))
+    assert b"\x00" not in memory.memory.data
+    started = time.perf_counter()
+    outcome = scan(headers, base=BASE, config=COUNTED, memory=memory)
+    assert time.perf_counter() - started < 30  # an algorithmic bound; this took hours before
+    assert outcome.results == () and not outcome.truncated and not outcome.cancelled
+    assert memory.reads.count((_FAR, 2 * units)) == 2  # once as UNICODE_STRING, once as ANSI_STRING
+    assert memory.total == 2 * 2 * units
+
+
+def test_std_strings_sharing_a_rejected_buffer_stay_within_the_budget():
+    data, memory = _hostile(STD, count=4096)
+    started = time.perf_counter()
+    outcome = scan(data, base=BASE, config=STD, memory=memory)
+    assert time.perf_counter() - started < 30
+    assert outcome.results == () and outcome.truncated and not outcome.cancelled
+    assert memory.total <= scanner_module.MAX_SCAN_FOLLOWED_BYTES
+
+
+@pytest.mark.parametrize("config", [COUNTED, STD], ids=["counted", "std"])
+def test_reads_behind_pointers_stop_at_the_budget(monkeypatch, config):
+    budget = 1 << 20
+    monkeypatch.setattr(scanner_module, "MAX_SCAN_FOLLOWED_BYTES", budget)
+    data, memory = _hostile(config)
+    assert 4 * len(data) < budget  # the budget, not four times the input, applies
+    outcome = scan(data, base=BASE, config=config, memory=memory)
+    assert outcome.truncated and not outcome.cancelled and outcome.results == ()
+    assert budget - 0x20000 < memory.total <= budget
+
+
+@pytest.mark.parametrize("config", [COUNTED, STD], ids=["counted", "std"])
+def test_cancellation_is_polled_by_the_bytes_read_behind_pointers(config):
+    data, memory = _hostile(config, count=1024 if config.std_strings else 2048)  # 32 KiB of objects or headers
+    assert len(data) // 8 <= scanner_module._CANCEL_EVERY  # too few positions for the position-based poll
+    polls = []
+
+    def cancel():
+        polls.append(memory.total)
+        return len(polls) == 2
+
+    outcome = scan(data, base=BASE, config=config, memory=memory, should_cancel=cancel)
+    assert outcome.cancelled and outcome.results == ()
+    assert polls[0] == 0 and len(polls) == 2  # polled before the first read behind a pointer, then per MiB
+    assert memory.total <= scanner_module._CANCEL_BYTES + 0xFFFF
+
+
+def test_the_input_size_raises_the_budget(monkeypatch):
+    monkeypatch.setattr(scanner_module, "MAX_SCAN_FOLLOWED_BYTES", 1)
+    header, buffer = build_counted_unicode("still found", buffer_address=BASE + 0x100)
+    data = Image(BASE, 0x200).put(BASE, header).put(BASE + 0x100, buffer).bytes()
+    outcome = scan(data, base=BASE, config=COUNTED)  # four times 0x200 bytes may be read
+    assert [r.value for r in outcome.results] == ["still found"] and not outcome.truncated
+
+
+@pytest.mark.parametrize("config", [COUNTED, STD], ids=["counted", "std"])
+def test_the_follow_limit_is_reported_apart_from_the_result_cap(monkeypatch, config):
+    monkeypatch.setattr(scanner_module, "MAX_SCAN_FOLLOWED_BYTES", 1 << 20)
+    data, memory = _hostile(config)
+    outcome = scan(data, base=BASE, config=config, memory=memory)
+    assert outcome.follow_limited and outcome.truncated and not outcome.capped and not outcome.cancelled
+
+
+def test_structures_rejected_before_their_text_is_judged_cost_no_budget(monkeypatch):
+    """Buffers with NUL characters are rejected before their text is judged (decoding and the NUL check run in C):
+    reading them does not count toward the budget, however much is read."""
+    monkeypatch.setattr(scanner_module, "MAX_SCAN_FOLLOWED_BYTES", 1)  # four times the input: 128 KiB
+    count, units = 2048, 0x7FFF
+    data = _counted_headers(count, units, _FAR, 2)
+    text = ("Abcdefg" + chr(0)) * ((units + count) // 8 + 1)
+    memory = _CountingMemory(FlatMemory(text[:units + count].encode("utf-16-le"), _FAR))
+    outcome = scan(data, base=BASE, config=COUNTED, memory=memory)
+    assert outcome.results == () and not outcome.truncated and not outcome.follow_limited
+    assert memory.total == count * 2 * 2 * units  # 256 MiB read behind pointers, each buffer once per kind
+    polls = []
+    memory.reads.clear()
+    scan(data, base=BASE, config=COUNTED, memory=memory, should_cancel=lambda: polls.append(1) or False)
+    assert len(polls) >= memory.total // (scanner_module._CANCEL_BYTES + 0xFFFF)  # still polled per MiB read
+
+
+def test_passes_over_the_data_still_run_after_the_follow_limit(monkeypatch):
+    """The UNICODE_STRING pass reaches the budget: the std::string pass follows no pointer, while the BSTR,
+    ShortString and chain passes (and the Delphi pass before them) still find their strings."""
+    budget = 1 << 20
+    monkeypatch.setattr(scanner_module, "MAX_SCAN_FOLLOWED_BYTES", budget)
+    headers, memory = _hostile(COUNTED)
+    tail = Image(BASE + len(headers), 0x400)
+    literal, chars = build_unicode_string("Delphi literal", 8)
+    tail.put(BASE + len(headers), literal)
+    tail.put(BASE + len(headers) + 0x100, BSTR_HELLO)
+    tail.put(BASE + len(headers) + 0x200, b"\x00" + SHORT_TCOMPONENT + b"\x00")
+    chain = b"".join(bytes((len(word),)) + word for word in (b"one two", b"three four", b"five six")) + b"\x00"
+    tail.put(BASE + len(headers) + 0x300, b"\x00" + chain)
+    heap = _FAR - 0x1000  # not readable: a std::string pass would try, and fail
+    obj, _heap = build_std_string("std::string on the heap", "x64", "msvc", address=BASE + len(headers) + 0x380,
+                                  heap_address=heap)
+    tail.put(BASE + len(headers) + 0x380, obj)
+    config = ScanConfig(bstr=True, short_strings=True, prefixed_chains=True, std_strings=True)
+    scan(tail.bytes(), base=BASE + len(headers), config=config, memory=memory)
+    assert [read for read in memory.reads if read[0] == heap]  # followed when the budget allows
+    memory.reads.clear()
+    outcome = scan(headers + tail.bytes(), base=BASE, config=config, memory=memory)
+    assert outcome.follow_limited and outcome.truncated and not outcome.capped and not outcome.cancelled
+    assert [(r.kind, r.value) for r in outcome.results] == [
+        ("delphi-unicode", "Delphi literal"), ("bstr", "Hello"), ("delphi-short", "TComponent"),
+        ("u8-prefixed", "one two"), ("u8-prefixed", "three four"), ("u8-prefixed", "five six")]
+    assert outcome.results[0].anchor == BASE + len(headers) + chars
+    assert memory.total <= budget and not [read for read in memory.reads if read[0] == heap]  # not followed
+
+
+def test_a_full_scan_is_capped_not_follow_limited():
+    data = b"".join(build_counted_unicode(f"string {n:03d}", buffer_address=BASE + 0x2000 + 0x20 * n)[0]
+                    for n in range(64))
+    image = Image(BASE, 0x3000).put(BASE, data)
+    for n in range(64):
+        image.put(BASE + 0x2000 + 0x20 * n, build_counted_unicode(f"string {n:03d}", buffer_address=0)[1])
+    outcome = scan(image.bytes(), base=BASE, config=ScanConfig(delphi=False, max_results=4))
+    assert outcome.capped and outcome.truncated and not outcome.follow_limited and len(outcome.results) == 4
+
+
+_BASE32 = 0x10000000
+
+
+def _code_like(rng, size):
+    """Bytes with about the share of zero bytes of x86 code (one in six)."""
+    return bytes(0 if rng.random() < 0.17 else rng.randrange(1, 256) for _ in range(size))
+
+
+def test_dense_pointer_table_into_code_is_scanned_in_full(monkeypatch):
+    """Benign: a dense 32-bit table whose (u16, u16, u32) entries look like UNICODE_STRING headers pointing into
+    code, as in real 32-bit DLLs (a 4 MiB window of shell32 reads over 100 MiB behind such pointers).  Every one
+    is rejected before its text is judged, so the scan follows every pointer and loses no result."""
+    rng = random.Random(0x5EED)
+    code_at, code_size = _BASE32 + 0x8000, 0x20000
+    image = Image(_BASE32, 0x8000 + code_size)
+    image.put(code_at, _code_like(rng, code_size))
+    for slot in range(0x800):  # 16 KiB of table entries
+        length = rng.randrange(0x400, 0x10000, 2)
+        maximum = length if rng.random() < 0.7 else rng.randrange(length, 0x10000)
+        image.put(_BASE32 + 8 * slot, struct.pack("<HHI", length, maximum, code_at + rng.randrange(code_size - length)))
+    expected = []
+    texts = ["\\Registry\\Machine\\Software", "kernel32.dll", "Привет мир", "日本語のテキスト"]
+    for number, text in enumerate(texts):  # real UNICODE_STRINGs after the table
+        header, buffer = build_counted_unicode(text, buffer_address=_BASE32 + 0x6000 + 0x100 * number, ptrsize=4)
+        image.put(_BASE32 + 0x4000 + 8 * number, header).put(_BASE32 + 0x6000 + 0x100 * number, buffer)
+        expected.append(("unicode-string", _BASE32 + 0x4000 + 8 * number, text))
+    header, buffer = build_counted_ansi("GetProcAddress", buffer_address=_BASE32 + 0x6800, ptrsize=4)
+    image.put(_BASE32 + 0x4040, header).put(_BASE32 + 0x6800, buffer)
+    expected.append(("ansi-string", _BASE32 + 0x4040, "GetProcAddress"))
+    literal, chars = build_unicode_string("Delphi literal after the table")
+    image.put(_BASE32 + 0x5000, literal)
+    expected.append(("delphi-unicode", _BASE32 + 0x5000 + chars, "Delphi literal after the table"))
+    image.put(_BASE32 + 0x5800, build_bstr("BSTR after the table"))
+    expected.append(("bstr", _BASE32 + 0x5804, "BSTR after the table"))
+    expected.sort(key=lambda item: item[1])
+    data = image.bytes()
+    config = ScanConfig(ptrsize=4, bstr=True)
+    memory = _CountingMemory(FlatMemory(data, _BASE32))
+    outcome = scan(data, base=_BASE32, config=config, memory=memory)
+    assert not outcome.truncated and not outcome.follow_limited and not outcome.capped and not outcome.cancelled
+    assert [(r.kind, r.anchor, r.value) for r in outcome.results] == expected
+    assert memory.total > scanner_module.MAX_SCAN_FOLLOWED_BYTES  # far more than the budget for judged text
+    # Nothing judged but the real strings: the smallest budget (four times the input, 640 KiB) is plenty.
+    monkeypatch.setattr(scanner_module, "MAX_SCAN_FOLLOWED_BYTES", 1)
+    assert scan(data, base=_BASE32, config=config) == outcome
+    monkeypatch.setattr(scanner_module, "MAX_SCAN_FOLLOWED_BYTES", 1 << 60)
+    assert scan(data, base=_BASE32, config=config) == outcome  # the same as with no budget at all
+
+
+def test_verdict_cache_is_emptied_when_full(monkeypatch):
+    monkeypatch.setattr(scanner_module, "_VERDICT_CACHE_MAX", 2)
+    image = Image(BASE, 0x1000)
+    texts = ["first text", "second text", "third text", "Жук Ωμέγα", "fourth text"]
+    for number, text in enumerate(texts * 3):  # every buffer is shared by three structures
+        address = BASE + 0x800 + 0x40 * (number % len(texts))
+        header, buffer = build_counted_unicode(text, buffer_address=address)
+        image.put(BASE + 0x10 * number, header).put(address, buffer)
+    memory = _CountingMemory(FlatMemory(image.bytes(), BASE))
+    found = scan(image.bytes(), base=BASE, config=COUNTED, memory=memory).results
+    assert [(r.anchor, r.value) for r in found] == [
+        (BASE + 0x10 * number, text) for number, text in enumerate(texts * 3) if text != "Жук Ωμέγα"]
+    assert len(memory.reads) > 2 * len(texts)  # evicted verdicts were judged again
+    monkeypatch.setattr(scanner_module, "_VERDICT_CACHE_MAX", 1 << 16)
+    assert scan(image.bytes(), base=BASE, config=COUNTED).results == found
+
+
+def _terminated(memory, result, unit):
+    if result.detail("maximum_length") == result.data_length:
+        return True
+    return memory.read(result.data_start + result.data_length, unit) == b"\x00" * unit
+
+
+def _reference_counted(data, base, config, memory):
+    """The UNICODE_STRING / ANSI_STRING scan as plainly defined: every structure reads and judges its buffer."""
+    out = []
+    limit = min(config.max_string_bytes, 0xFFFF)
+    need = max(config.min_length, 1)
+    strict = not config.relaxed_counted
+    for offset in range((-base) % 8, len(data) - 16 + 1, 8):
+        length, maximum, padding, buffer = struct.unpack_from("<HHIQ", data, offset)
+        if (padding and strict) or length == 0 or length > maximum or buffer < 1 or length > limit:
+            continue
+        result = None
+        if length % 2 == 0 and maximum % 2 == 0 and buffer % 2 == 0 and length >= 2 * need:
+            try:
+                result = read_unicode_string(data, offset, base=base, memory=memory, max_bytes=limit,
+                                             check_padding=strict)
+            except ParseError:
+                result = None
+            if result is not None and (not config.plausible(result.value) or misread_ascii(result.value)
+                                       or (strict and not _terminated(memory, result, 2))):
+                result = None
+        if result is None and length >= need:
+            try:
+                result = read_ansi_string(data, offset, base=base, memory=memory, encoding=config.ansi_encoding,
+                                          max_bytes=limit, check_padding=strict)
+            except ParseError:
+                result = None
+            if result is not None and (not config.plausible(result.value)
+                                       or (strict and not _terminated(memory, result, 1))):
+                result = None
+        if result is not None:
+            out.append(result)
+    return resolve_overlaps(out)
+
+
+def test_counted_scan_fuzz_matches_the_plain_definition(monkeypatch):
+    """Seeded: inflated, shared and distinct buffers; the cached scan finds exactly what reading each one finds."""
+    rng = random.Random(0xC0DE)
+    texts = ["\\Registry\\Machine", "Привет мир", "Жук Ωμέγα", "日本語のテキスト", "ab", "\x01\x02\x03\x04x",
+             "kernel32.dll", "4M4M4M4M", "x" * 300]
+    found = 0
+    for iteration in range(300):
+        cache = rng.randint(1, 4) if iteration % 3 == 0 else 1 << 16
+        monkeypatch.setattr(scanner_module, "_VERDICT_CACHE_MAX", cache)
+        image = Image(BASE, 0x1000)
+        pool = []
+        for _ in range(rng.randint(1, 6)):  # buffers several structures may share
+            address = BASE + 0x800 + rng.randrange(0, 0x700, rng.choice((1, 2)))
+            raw = rng.choice(texts).encode(rng.choice(("utf-16-le", "cp1252", "utf-8")), "replace")
+            raw = raw[:0xFFE - (address - BASE)]
+            image.put(address, raw)
+            if rng.random() < 0.7:
+                image.put(address + len(raw), b"\x00\x00")
+            pool.append((address, len(raw)))
+        for slot in range(0, 0x800, 16):
+            if rng.random() < 0.3:
+                continue
+            if rng.random() < 0.8:
+                address, size = rng.choice(pool)
+            else:
+                address, size = BASE + rng.randrange(0, 0x1000), rng.randrange(1, 0x100)
+            length = rng.choice((size, size, size + rng.randint(1, 4), rng.randint(1, 0xFFFF))) & 0xFFFF
+            maximum = rng.choice((length, length + 1, length + 2, rng.randint(0, 0xFFFF))) & 0xFFFF
+            padding = 0 if rng.random() < 0.9 else rng.randint(1, 0xFFFFFFFF)
+            image.put(BASE + slot, struct.pack("<HHIQ", length, maximum, padding, address))
+        data = bytearray(image.bytes())
+        for _ in range(rng.randint(0, 8)):  # bit flips
+            data[rng.randrange(len(data))] ^= 1 << rng.randrange(8)
+        data = bytes(data)
+        config = ScanConfig(delphi=False, relaxed_counted=rng.random() < 0.3, min_length=rng.choice((1, 4)),
+                            max_string_bytes=rng.choice((0x80, 0x10000)))
+        memory = FlatMemory(data, BASE)
+        outcome = scan(data, base=BASE, config=config, memory=memory)
+        assert not outcome.truncated and not outcome.cancelled
+        assert list(outcome.results) == _reference_counted(data, BASE, config, memory), iteration
+        found += len(outcome.results)
+    assert found > 1000  # the fuzz cases are not all rejected

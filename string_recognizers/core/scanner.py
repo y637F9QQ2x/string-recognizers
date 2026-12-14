@@ -33,10 +33,21 @@ results overlap, the higher-priority kind wins (order of :data:`PRIORITY`).
 
 One scan collects at most ``4 * max_results`` candidates and
 :data:`MAX_SCAN_CHARS` characters of text; a scan that reaches either cap
-stops and reports itself truncated.  Regular expressions never run over the
-whole buffer in one call: each call covers at most :data:`_REGEX_WINDOW`
-start positions (plus what the longest match needs), so the GIL is released
-regularly; the results are exactly those of one call over the whole buffer.
+stops and reports itself truncated.  Following pointers has a budget of its
+own, :data:`MAX_SCAN_FOLLOWED_BYTES` (or four times the input, if that is
+more), for the bytes read behind pointers for text the scan judges: a
+``UNICODE_STRING`` / ``ANSI_STRING`` or ``std::string`` none of whose text
+reaches the plausibility test (not terminated, unreadable, not valid in its
+encoding, an embedded NUL) costs none of it.  A scan that reaches the budget
+stops following pointers but still runs the passes over the data itself,
+and reports itself ``follow_limited`` (and truncated).  Cancellation is
+polled by position and by all bytes read behind pointers (every
+:data:`_CANCEL_BYTES`).  ``UNICODE_STRING`` / ``ANSI_STRING`` structures
+that share a buffer read and judge it once per kind.  Regular expressions
+never run over the whole buffer in one call: each call covers at most
+:data:`_REGEX_WINDOW` start positions (plus what the longest match needs),
+so the GIL is released regularly; the results are exactly those of one call
+over the whole buffer.
 """
 
 from __future__ import annotations
@@ -60,6 +71,7 @@ from .scoring import DEFAULT_MAX_SCRIPTS, is_plausible_text, score_text
 
 __all__ = [
     "MAX_SCAN_CHARS",
+    "MAX_SCAN_FOLLOWED_BYTES",
     "PRIORITY",
     "ScanConfig",
     "ScanOutcome",
@@ -81,6 +93,21 @@ _CANCEL_EVERY = 4096
 _RTTI_CANCEL_EVERY = 64
 #: Characters of text one scan collects at most (the scan stops there and reports itself truncated).
 MAX_SCAN_CHARS = 64 << 20
+#: Bytes one scan reads behind pointers for text it judges, or :data:`_FOLLOWED_FACTOR` times its input if that is
+#: more (the scan then follows no more pointers and reports itself ``follow_limited``): what it reads for a
+#: ``UNICODE_STRING`` / ``ANSI_STRING`` or for the ``std::string`` objects at one position some of whose text
+#: decodes cleanly and goes on to the plausibility test, and every read of the RTTI pass.  Reads for a structure
+#: none of whose text gets that far (not terminated, unreadable, not valid in its encoding, an embedded NUL) do
+#: not count.  Judging text is the costly part (16 MiB of it takes a fraction of a second).  Real binaries judge
+#: little: at most 0.7 MiB per 4 MiB window in a check of 60 large Windows DLLs with every kind enabled, while the
+#: structures they reject unjudged read up to 17 GiB per window in memory-dump mode, at a few GiB per second.
+MAX_SCAN_FOLLOWED_BYTES = 16 << 20
+#: The budget is raised to this many times the input when that is more.
+_FOLLOWED_FACTOR = 4
+#: Cancellation is also polled at the first read behind a pointer and then after every this many bytes read.
+_CANCEL_BYTES = 1 << 20
+#: Verdicts one scan keeps for ``UNICODE_STRING`` / ``ANSI_STRING`` buffers (emptied when full).
+_VERDICT_CACHE_MAX = 1 << 16
 #: One scan collects at most this many times ``max_results`` candidates (before overlaps are resolved).
 _RAW_RESULTS_FACTOR = 4
 #: Start positions one regular-expression call examines; the GIL is held for a whole call.
@@ -119,6 +146,10 @@ class _Exhausted(Exception):
     """Raised by :class:`_Sink` once a scan collected more candidates or text than it may keep."""
 
 
+class _FollowLimit(Exception):
+    """Raised by :class:`_MeteredMemory` instead of a read past its budget."""
+
+
 class _Sink(list):  # type: ignore[type-arg]
     """The candidates one scan collects; raises :class:`_Exhausted` past ``max_count`` or ``max_chars``."""
 
@@ -141,6 +172,48 @@ class _Sink(list):  # type: ignore[type-arg]
     def __iadd__(self, items: Iterable[RecognizedString]) -> "_Sink":  # type: ignore[override]
         self.extend(items)
         return self
+
+
+class _MeteredMemory:
+    """The :class:`~.reader.Memory` a scan follows pointers through.
+
+    It counts the bytes asked for twice: in ``total`` (every read) and in
+    ``judged``, from which a pass takes back (:meth:`refund`) what it read
+    for a structure none of whose text it judged.  It polls ``cancel`` at
+    the first read and after every :data:`_CANCEL_BYTES` of ``total``
+    (raising :class:`_Cancelled`), and instead of a read that would take
+    ``judged`` past ``budget`` it sets ``limited`` and raises
+    :class:`_FollowLimit`.  Neither is a :class:`ParseError`, so the
+    parsers' own error handling lets both through to :func:`scan`.
+    """
+
+    __slots__ = ("memory", "budget", "cancel", "total", "judged", "next_poll", "limited")
+
+    def __init__(self, memory: Memory, budget: int, cancel: Callable[[], bool]) -> None:
+        self.memory = memory
+        self.budget = budget
+        self.cancel = cancel
+        self.total = 0
+        self.judged = 0
+        self.next_poll = 0
+        self.limited = False
+
+    def read(self, address: int, length: int) -> bytes:
+        # read_exact asks for 1 to MAX_READ_BYTES bytes
+        if self.judged + length > self.budget:
+            self.limited = True
+            raise _FollowLimit
+        self.total += length
+        self.judged += length
+        if self.total > self.next_poll:
+            self.next_poll = self.total + _CANCEL_BYTES
+            if self.cancel():
+                raise _Cancelled
+        return self.memory.read(address, length)
+
+    def refund(self, mark: int) -> None:
+        """Take back what was read since ``judged`` was ``mark``: none of the structure's text was judged."""
+        self.judged = mark
 
 
 def _windowed(pattern: "re.Pattern[bytes]", data: bytes, longest: int) -> Iterator["re.Match[bytes]"]:
@@ -284,9 +357,21 @@ class ScanConfig:
 
 @dataclass(frozen=True)
 class ScanOutcome:
+    """What :func:`scan` found.
+
+    ``truncated``: results may be missing, because ``capped`` or
+    ``follow_limited`` (or both) is set.  ``capped``: the scan collected
+    more candidates, text or results than it keeps, and dropped the rest.
+    ``follow_limited``: the reads behind pointers reached their budget
+    (:data:`MAX_SCAN_FOLLOWED_BYTES`), so later pointers were not followed
+    (the passes over the data itself still ran).
+    """
+
     results: Tuple[RecognizedString, ...]
     truncated: bool = False
     cancelled: bool = False
+    capped: bool = False
+    follow_limited: bool = False
 
 
 def _sort_key(result: RecognizedString) -> Tuple[int, int, int, str]:
@@ -573,16 +658,53 @@ def misread_ascii(text: str) -> bool:
     return considered >= 2 and 4 * pairs >= 3 * considered
 
 
-def _counted_terminated(memory: Memory, result: RecognizedString, unit: int) -> bool:
-    """``MaximumLength`` equals ``Length``, or a NUL follows the text inside ``MaximumLength``."""
-    # The reader guarantees Length <= MaximumLength in whole code units, so a larger maximum has room for a NUL.
-    if result.detail("maximum_length") == result.data_length:
-        return True
-    return _try_read(memory, result.data_start + result.data_length, unit) == b"\x00" * unit
+#: Text (``None``: rejected) of a ``UNICODE_STRING`` / ``ANSI_STRING`` buffer by (kind, Buffer, Length).
+_Verdicts = Dict[Tuple[str, int, int], Optional[str]]
 
 
-def _scan_counted(reader: ByteReader, base: int, config: ScanConfig, memory: Memory, cancel: Callable[[], bool],
-                  bounds: Tuple[int, int], out: List[RecognizedString]) -> None:
+def _counted_at(kind: str, encoding: str, reader: ByteReader, offset: int, base: int, config: ScanConfig,
+                memory: Memory, fields: Tuple[int, int, int], limit: int, strict: bool,
+                verdicts: _Verdicts) -> Tuple[Optional[RecognizedString], bool]:
+    """The plausible ``kind`` structure at ``offset`` whose header (``fields``: Length, MaximumLength, Buffer)
+    the caller checked, or ``None``; and whether its text was judged (went on to the plausibility test) now.
+
+    Whether the buffer holds plausible text depends only on (kind, Buffer,
+    Length), so structures that share a buffer read and judge it once;
+    every structure still gets its own result.  In strict mode the
+    terminator inside ``MaximumLength`` is checked first, with a 1- or
+    2-byte read, before the up to 64 KiB of text.
+    """
+    length, maximum, buffer = fields
+    unicode = kind == winstructs.KIND_UNICODE
+    unit = 2 if unicode else 1
+    # Length <= MaximumLength in whole code units (checked by the caller), so a larger maximum has room for a NUL.
+    if strict and maximum != length and _try_read(memory, buffer + length, unit) != b"\x00" * unit:
+        return None, False  # neither filled exactly nor NUL-terminated inside MaximumLength
+    key = (kind, buffer, length)
+    text: Optional[str]
+    judged = False
+    if key in verdicts:
+        text = verdicts[key]
+    else:
+        try:
+            text = winstructs._read(kind, reader, offset, config.ptrsize, base, memory, encoding, 1, limit, False,
+                                    strict, unicode).value
+        except ParseError:  # unreadable, not valid in its encoding or with an embedded NUL
+            text = None
+        else:
+            judged = True
+            if not config.plausible(text) or (unicode and misread_ascii(text)):
+                text = None
+        if len(verdicts) >= _VERDICT_CACHE_MAX:
+            verdicts.clear()
+        verdicts[key] = text
+    if text is None:
+        return None, judged
+    return winstructs._result(kind, text, base + offset, config.ptrsize, length, maximum, buffer, encoding), judged
+
+
+def _scan_counted(reader: ByteReader, base: int, config: ScanConfig, memory: _MeteredMemory,
+                  cancel: Callable[[], bool], bounds: Tuple[int, int], out: List[RecognizedString]) -> None:
     p = config.ptrsize
     size = winstructs.struct_size(p)
     unpack = struct.Struct("<HHIQ" if p == 8 else "<HHI").unpack_from
@@ -591,6 +713,7 @@ def _scan_counted(reader: ByteReader, base: int, config: ScanConfig, memory: Mem
     need = max(config.min_length, 1)
     strict = not config.relaxed_counted
     lo, hi = bounds
+    verdicts: _Verdicts = {}
     for count, offset in enumerate(range((-base) % p, reader.size - size + 1, p)):
         if count % _CANCEL_EVERY == 0 and count and cancel():
             raise _Cancelled
@@ -603,27 +726,21 @@ def _scan_counted(reader: ByteReader, base: int, config: ScanConfig, memory: Mem
             length, maximum, buffer = fields
         if length == 0 or length > maximum or not lo <= buffer < hi or length > limit:
             continue
+        header = (length, maximum, buffer)
         result: Optional[RecognizedString] = None
+        mark = memory.judged
+        judged = False
         if length % 2 == 0 and maximum % 2 == 0 and buffer % 2 == 0 and length >= 2 * need:
-            try:
-                result = winstructs._read(winstructs.KIND_UNICODE, reader, offset, p, base, memory, "utf-16-le", 1,
-                                          limit, False, strict, True)
-            except ParseError:
-                result = None
-            if result is not None and (not config.plausible(result.value) or misread_ascii(result.value)
-                                       or (strict and not _counted_terminated(memory, result, 2))):
-                result = None
+            result, judged = _counted_at(winstructs.KIND_UNICODE, "utf-16-le", reader, offset, base, config, memory,
+                                         header, limit, strict, verdicts)
         if result is None and length >= need:
-            try:
-                result = winstructs._read(winstructs.KIND_ANSI, reader, offset, p, base, memory,
-                                          config.ansi_encoding, 1, limit, False, strict, False)
-            except ParseError:
-                result = None
-            if result is not None and (not config.plausible(result.value)
-                                       or (strict and not _counted_terminated(memory, result, 1))):
-                result = None
+            result, ansi_judged = _counted_at(winstructs.KIND_ANSI, config.ansi_encoding, reader, offset, base,
+                                              config, memory, header, limit, strict, verdicts)
+            judged = judged or ansi_judged
         if result is not None:
             out.append(result)
+        elif not judged:
+            memory.refund(mark)  # no text of this structure was judged: what it read does not count
 
 
 def _scan_bstr(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
@@ -730,8 +847,8 @@ def _scan_chains(reader: ByteReader, base: int, config: ScanConfig, cancel: Call
                 covered = pos
 
 
-def _scan_std(reader: ByteReader, base: int, config: ScanConfig, memory: Memory, cancel: Callable[[], bool],
-              out: List[RecognizedString]) -> None:
+def _scan_std(reader: ByteReader, base: int, config: ScanConfig, memory: _MeteredMemory,
+              cancel: Callable[[], bool], out: List[RecognizedString]) -> None:
     p = config.ptrsize
     layouts = stdstring.expand_compiler(config.std_compiler)
     options = [stdstring._Options(base, memory, "utf-8", max(config.min_length, 1), config.max_string_bytes, False,
@@ -739,19 +856,23 @@ def _scan_std(reader: ByteReader, base: int, config: ScanConfig, memory: Memory,
     for count, offset in enumerate(range((-base) % p, reader.size - p + 1, p)):
         if count % _CANCEL_EVERY == 0 and count and cancel():
             raise _Cancelled
-        found = False
+        mark = memory.judged
+        judged = found = False
         for opts in options:
             for layout in layouts:
                 try:
                     result = stdstring._read_layout(reader, offset, p, layout, opts)
-                except ParseError:
+                except ParseError:  # no object, or its text is unreadable or not valid
                     continue
+                judged = True
                 if config.plausible(result.value):
                     out.append(result)
                     found = True
                     break
             if found:
                 break
+        if not judged:
+            memory.refund(mark)  # no text at this position was judged: what it read does not count
 
 
 def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None, memory: Optional[Memory] = None,
@@ -764,37 +885,43 @@ def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None,
     ``pointer_range`` (``(start, end)``) is where ``Buffer`` pointers can
     point: by default the data itself when ``memory`` is not given, anywhere
     otherwise; values outside it are rejected without a read.
-    ``should_cancel`` is polled regularly; a cancelled scan returns what it
-    found so far.  A scan that collects ``4 * max_results`` candidates or
-    :data:`MAX_SCAN_CHARS` characters of text stops there and is
-    ``truncated``, as is one with more than ``max_results`` results.
+    ``should_cancel`` is polled regularly, also by the bytes read behind
+    pointers; a cancelled scan returns what it found so far.  A scan that
+    collects ``4 * max_results`` candidates or :data:`MAX_SCAN_CHARS`
+    characters of text stops there and is ``capped``, as is one with more
+    than ``max_results`` results.  A scan that would read more than
+    :data:`MAX_SCAN_FOLLOWED_BYTES` (or four times ``data``, if that is
+    more) behind pointers for text it judges follows no more pointers and is
+    ``follow_limited``; the passes over the data itself still run.  Either
+    makes it ``truncated``.
     """
     config = config if config is not None else ScanConfig()
     if not isinstance(config, ScanConfig):
         raise TypeError("config must be a ScanConfig")
     check_base(base)
     reader = ByteReader(data)
-    source = memory if memory is not None else FlatMemory(reader.data, base)
     if pointer_range is None:
         pointer_range = (1, MAX_ADDRESS + 1) if memory is not None else (max(base, 1), base + reader.size)
     elif not (isinstance(pointer_range, tuple) and len(pointer_range) == 2):
         raise TypeError("pointer_range must be a (start, end) tuple")
     cancel = should_cancel if should_cancel is not None else (lambda: False)
+    source = _MeteredMemory(memory if memory is not None else FlatMemory(reader.data, base),
+                            max(MAX_SCAN_FOLLOWED_BYTES, _FOLLOWED_FACTOR * reader.size), cancel)
     found = _Sink(_RAW_RESULTS_FACTOR * config.max_results, MAX_SCAN_CHARS)
-    cancelled = exhausted = False
+    cancelled = capped = False
     try:
         if config.delphi:
             _scan_delphi(reader, base, config, cancel, found)
         if config.delphi_heap:
             _scan_delphi_heap(reader, base, config, cancel, found)
         if config.delphi_rtti:
-            _scan_rtti(reader, base, config, source, cancel, found)
+            _follow(source, lambda: _scan_rtti(reader, base, config, source, cancel, found))
         if config.windows_structs:
-            _scan_counted(reader, base, config, source, cancel, pointer_range, found)
+            _follow(source, lambda: _scan_counted(reader, base, config, source, cancel, pointer_range, found))
         if config.bstr:
             _scan_bstr(reader, base, config, cancel, found)
         if config.std_strings:
-            _scan_std(reader, base, config, source, cancel, found)
+            _follow(source, lambda: _scan_std(reader, base, config, source, cancel, found))
         if config.short_strings:
             _scan_short(reader, base, config, cancel, found)
         if config.prefixed_chains:
@@ -802,10 +929,22 @@ def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None,
     except _Cancelled:
         cancelled = True
     except _Exhausted:
-        exhausted = True
+        capped = True
     results = resolve_overlaps(found)
-    truncated = exhausted or len(results) > config.max_results
-    return ScanOutcome(tuple(results[:config.max_results]), truncated, cancelled)
+    capped = capped or len(results) > config.max_results
+    return ScanOutcome(tuple(results[:config.max_results]), capped or source.limited, cancelled, capped,
+                       source.limited)
+
+
+def _follow(source: _MeteredMemory, run: Callable[[], None]) -> None:
+    """``run`` a pass that follows pointers through ``source``, unless ``source`` reached its budget; a pass that
+    reaches it stops there (what it found is kept), and the passes after it follow no pointers."""
+    if source.limited:
+        return
+    try:
+        run()
+    except _FollowLimit:
+        pass  # source.limited is set
 
 
 # --------------------------------------------------------------------------- one address

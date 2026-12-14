@@ -116,8 +116,24 @@ The view is scanned in 4 MiB windows that overlap by `maxStringKiB`, so strings
 crossing a window boundary are found once. A scan stops after `maxScanMiB` and
 keeps at most 100000 strings; it also stops early when the strings it found
 hold more than 64 Mi characters of text or number more than 200000 (for
-example many structures that all point at one long buffer). The report says
-when a limit was reached.
+example many structures that all point at one long buffer).
+
+Following pointers (`UNICODE_STRING` / `ANSI_STRING` buffers, `std::string`
+data and Delphi RTTI) has a budget of 16 MiB per window (or four times the
+window size, if that is more). Everything the RTTI search reads counts. For a
+`UNICODE_STRING` / `ANSI_STRING` or `std::string`, what is read counts only
+when its text goes on to the checks above, not when the buffer is rejected
+before that (not terminated, unreadable, not valid in its encoding, or holding
+a NUL character), however long it is. Real binaries stay far below the budget:
+in a check of the 30 largest DLLs in each of `System32` and `SysWOW64` of a
+Windows 11 system, with the default settings and with every scan kind and the
+memory-dump mode enabled, no 4 MiB window used more than 0.7 MiB of it. A
+window that reaches the budget follows no more pointers but still runs its
+other searches (Delphi literals, `BSTR`s, `ShortString`s, chains), and the
+report adds a `Pointers` line, separate from the `Results` line of the result
+limit. `UNICODE_STRING` / `ANSI_STRING` structures that share a buffer have it
+read and checked once (as UTF-16 text and, if that fails, as ANSI text). The
+report says when a limit was reached.
 
 `Recognize String at Address` also accepts heap strings (Delphi `refCnt` >= 0),
 strings with a single character, and a cursor placed on a Delphi or Free Pascal
@@ -141,8 +157,8 @@ page was used and where it came from.
 
 ## Decompiler string rendering
 
-On Binary Ninja versions that provide `StringRecognizer` (6.0 and later), the
-plugin registers a recognizer that renders constants in HLIL as strings when
+Through Binary Ninja's `StringRecognizer` API (available since Binary Ninja
+5.2), the plugin registers a recognizer that renders constants in HLIL as strings when
 they point at a Delphi `AnsiString` / `UnicodeString` literal (shown as
 `delphi"..."`, including 64-bit Free Pascal literals when enabled), the first
 character of a `BSTR` (`bstr"..."`), a `UNICODE_STRING` (`us"..."`) or an
@@ -184,6 +200,10 @@ of written bytes is split at NUL boundaries and into runs of printable
 characters; plausible strings are taken as UTF-8 first, then as UTF-16LE from
 the bytes no UTF-8 string claimed. Index-dependent decode operations count from
 the first byte of each block (see `skip` and `per_string` below).
+
+Binary Ninja's own outlining (`analysis.outlining.builtins`, on by default) can
+already show such stores in HLIL as `__builtin_strcpy`, `__builtin_wcscpy` or
+`__builtin_memcpy` calls; see [Prior art](#prior-art).
 
 When analysis was skipped for a function (it is too large, or excluded by a
 setting), the command says so and offers to analyze it.
@@ -360,38 +380,67 @@ Under **Settings > String Recognizers**:
 
 ## Prior art
 
-The tools below took on these strings long before this plugin did, and most
-of them do much more than it does. String Recognizers is a small,
-independent helper that covers part of the same ground inside Binary Ninja.
-Many thanks to their authors for building these tools and sharing what they
+The projects below, Binary Ninja itself among them, cover parts of the same
+ground. Many thanks to their authors for building them and sharing what they
 learned:
 
 - [FLOSS](https://github.com/mandiant/flare-floss) (FLARE Obfuscated String
-  Solver) by Mandiant (Apache-2.0) recovers stack strings, tight strings and
+  Solver) by Mandiant (Apache-2.0) extracts stack strings, tight strings and
   strings that a program decodes with its own routines, which it emulates.
-  This plugin covers only a small part of that: constant stack writes in one
-  function's MLIL and simple single-key decodings. For strings decoded at
-  run time, FLOSS is the tool to use.
+  The stack-string and decode commands here cover a small part of that:
+  constant stack writes found in each function's MLIL, optionally decoded
+  with operations you enter or with a detected single-key operation. For
+  strings decoded at run time, FLOSS is the tool to use.
 - [IDR](https://github.com/crypto2011/IDR) (Interactive Delphi Reconstructor)
-  by crypto2011 (MIT) is a long-standing standalone decompiler for Delphi
-  executables that recovers classes, RTTI and string literals, and much
-  more.
+  by crypto2011 (MIT) is a standalone decompiler for programs built with
+  Delphi 2 to Delphi XE4. Among much else it lists their RTTI, their
+  `ShortString`, `AnsiString`, `WideString` and `UnicodeString` literals and
+  their resource strings.
 - [DelphiHelper](https://github.com/eset/DelphiHelper) by ESET (BSD 2-Clause
   license, FreeBSD variant) is an IDA Pro plugin that parses Delphi RTTI
   structures (VMTs, field and method tables) and DFM forms.
 - [Dhrake](https://github.com/huettenhain/dhrake) by huettenhain (no license
   stated) is a set of Ghidra scripts that apply IDR's symbols and build Delphi
   class and VMT structures.
-- [Delphi Ninja](https://github.com/ImNotAVirus/delphi_ninja) by ImNotAVirus
-  (MIT) is a Binary Ninja plugin that finds Delphi class VMTs and defines
-  structures for them, and
-  [BinjaDelphiMapper](https://github.com/CTM1/BinjaDelphiMapper) by CTM1 (MIT)
-  is a Binary Ninja plugin that names Delphi functions from an IDR map file.
-  Both work on classes and functions; this plugin looks only at strings and
-  can be used alongside them.
+- These Binary Ninja plugins work on Delphi programs:
+  [Delphinja](https://github.com/psifertex/delphinja) by Jordan Wiens (MIT)
+  recovers Delphi and VCL class metadata (VMTs, published method and field
+  tables, RTTI) as types and names, demangles Borland symbols and ships WARP
+  signatures for the Delphi runtime;
+  [Delphi VMT Analyzer](https://github.com/ImNotAVirus/delphi_ninja) by
+  ImNotAVirus (MIT) finds Delphi class VMTs and defines a structure for each;
+  and [Delphi Mapper](https://github.com/CTM1/BinjaDelphiMapper)
+  (BinjaDelphiMapper) by Claudio Teixeira (CTM1, MIT) names Delphi functions
+  from a map file produced by IDR. The RTTI scan here reads some of the same
+  metadata (class names and the names in published field and method tables)
+  and treats it as strings: it reports and comments those names and can define
+  character arrays over them, but it defines no class types and names no
+  functions.
+- Binary Ninja itself, by Vector 35, covers part of this ground as well. Its
+  string analysis (setting `core.module.stringsAnalysis`, with
+  `analysis.unicode.utf8`, `analysis.unicode.utf16` and
+  `analysis.unicode.utf32`) detects strings in the binary, considering UTF-8,
+  UTF-16 and UTF-32 code points; String Recognizers reads the length fields,
+  headers and structures that Delphi, Free Pascal, the Windows API and the C++
+  standard libraries keep around such text. Its outlining (setting
+  `analysis.outlining.builtins`, on by default) can show runs of constant
+  stores, such as a string written into a buffer byte by byte, as
+  `__builtin_strcpy`, `__builtin_wcscpy`, `__builtin_memcpy` and related calls
+  in HLIL. The stack-string commands here work on MLIL: they list the strings
+  of one function or of every function in a report, comment each string at
+  the earliest instruction that writes it, keep the earlier contents of a
+  reused buffer and can decode each block. The decompiler rendering here uses
+  Binary Ninja's `StringRecognizer` API, whose documented examples in the
+  [binaryninja-api](https://github.com/Vector35/binaryninja-api) repository
+  (MIT) include `encoded_strings.py`, a recognizer that decodes XOR, add and
+  sub encoded strings, reading the decoder and its key from a type attribute.
 
-The decompiler rendering relies on Binary Ninja's own `StringRecognizer` API
-by Vector 35.
+[String Decoder](https://github.com/y637F9QQ2x/string-decoder) (MIT), another
+extension of this suite, decodes strings with recipes (chains of cipher,
+encoding and decompression steps, or a small per-byte program) applied to a
+selection, an address or a string-decryption function, and searches unknown
+keys by brute force. The decode commands here apply per-byte operations to
+stack blocks and selections.
 
 No code from these projects is used; this implementation follows the public
 format documentation: Embarcadero's DocWiki ("Internal Data Formats
@@ -402,9 +451,10 @@ and the PE format, and the memory layouts of `std::basic_string` objects as
 the public headers of the Microsoft STL, libstdc++ and libc++ declare them
 (only the layouts are used, to read the objects; no library code is
 included). String Recognizers is not affiliated with or endorsed by Mandiant,
-crypto2011, ESET, huettenhain, ImNotAVirus, CTM1, Vector 35, Embarcadero,
-the Free Pascal team, Microsoft, or the GCC or LLVM projects. If a credit
-here is wrong or missing, please open an issue so that it can be corrected.
+crypto2011, ESET, huettenhain, Jordan Wiens, ImNotAVirus, Claudio Teixeira
+(CTM1), Vector 35, Embarcadero, the Free Pascal team, Microsoft, or the GCC or
+LLVM projects. If a credit here is wrong or missing, please open an issue so
+that it can be corrected.
 
 ## Development
 
@@ -418,11 +468,12 @@ iterations per parser (fewer for full scans; every parser returns a result or
 raises its own `ParseError`; no other exception escapes). Hostile PE resource
 trees (overlapping or shared directories, huge names and version values) and
 scan inputs (many structures sharing one buffer, long runs of `FF` bytes) are
-tested for bounded work. In addition, the scanners were run by hand over two
-Delphi-built Inno Setup uninstallers (32- and 64-bit; not included in this
-repository): Delphi literals, about 1400 RTTI class names each and the 490
-string table entries were found in under a second each with the default
-settings.
+tested for bounded work, and a dense 32-bit table of `UNICODE_STRING`-like
+values pointing into code for a complete scan. In addition, the scanners were
+run by hand over two Delphi-built Inno Setup uninstallers (32- and 64-bit; not
+included in this repository): Delphi literals, about 1400 RTTI class names
+each and the 490 string table entries were found in under a second each with
+the default settings.
 
 The Binary Ninja side (`bn_adapter.py`, `plugin.py`) is tested against an
 offline stand-in of the Binary Ninja API in `tests/fake_binaryninja`. When a

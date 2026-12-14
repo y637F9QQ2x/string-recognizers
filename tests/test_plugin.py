@@ -1,4 +1,5 @@
 import json
+import random
 
 import binaryninja as bn
 import pytest
@@ -188,6 +189,62 @@ def test_recognize_at_command_lets_the_user_choose(settings):
     bn.queue_response("get_choice_input", None)  # cancelled: nothing is annotated
     plugin.recognize_at_command(view, DATA + 0x400)
     assert view.comments == {}
+
+
+def _bstr_blob(text):
+    raw = text.encode("utf-16-le")
+    return len(raw).to_bytes(4, "little") + raw + b"\x00\x00"
+
+
+def _error_boxes():
+    return [m for m in bn.MESSAGES if m[3] == bn.MessageBoxIcon.ErrorIcon]
+
+
+@pytest.mark.parametrize("blob", [_bstr_blob("Привет"), _bstr_blob("日本語"), b"\x0aWorld wide"],
+                         ids=["bstr-cyrillic", "bstr-cjk", "u8-prefixed-ascii"])
+def test_recognize_at_choice_dialog_accepts_any_text(settings, blob):
+    # The labels may hold characters above U+00FF (the text itself, or a garbage std::wstring reading of ASCII);
+    # the real get_choice_input encodes choices as Latin-1, so they must reach it as ASCII.
+    bn.STATE["ui"] = True
+    view = make_view()
+    view.write(DATA + 0x400, blob)
+    bn.queue_response("get_choice_input", 1)
+    results = plugin._safe(plugin.recognize_at_command)(view, DATA + 0x400)
+    assert results is not None and len(results) > 1
+    assert not _error_boxes()
+    (_name, (_prompt, _title, labels)) = bn.PROMPTS[0]
+    assert len(labels) == len(results) and all(label.isascii() for label in labels)
+    assert view.comments[results[1].anchor].startswith(MARKER)
+
+
+def test_recognize_at_choice_dialog_survives_random_text(settings):
+    """Seeded: random BMP and astral text as BSTRs; the choice dialog (cancelled) never fails."""
+    bn.STATE["ui"] = True
+    settings.set_bool(key("showReport"), False)
+    view = make_view()
+    rng = random.Random(0x5352)
+    # Letters of one writing system (plausible text, so several layouts match) or any BMP / astral character.
+    blocks = (0x0041, 0x00C0, 0x0391, 0x0410, 0x0531, 0x05D0, 0x0627, 0x0905, 0x0E01, 0x3041, 0x30A1, 0x4E00,
+              0xAC00, 0x1D400)
+    dialogs = 0
+    for _ in range(2000):
+        chars = []
+        block = rng.choice(blocks) if rng.random() < 0.5 else None
+        for _ in range(rng.randint(1, 11)):
+            if block is not None:
+                code = block + rng.randrange(0x18)
+            else:
+                code = rng.choice((rng.randint(0x20, 0xD7FF), rng.randint(0xE000, 0xFFFD),
+                                   rng.randint(0x10000, 0x10FFFF)))
+            chars.append(chr(code))
+        view.write(DATA + 0x400, bytes(64))
+        view.write(DATA + 0x400, _bstr_blob("".join(chars)))
+        before = len(bn.PROMPTS)
+        plugin._safe(plugin.recognize_at_command)(view, DATA + 0x400)  # no queued answer: the choice is cancelled
+        dialogs += len(bn.PROMPTS) > before
+    assert not _error_boxes()
+    assert not [entry for entry in bn.LOG if entry[0] == "error"]
+    assert dialogs > 500, dialogs  # the dialog was really shown
 
 
 # --------------------------------------------------------------------------- stack strings and decoding
@@ -397,3 +454,23 @@ def test_capped_scan_is_reported(settings, monkeypatch):
     info = dict(adapter.load_state(view).info)
     assert info["Results"].startswith("capped at 1") and "scan limit" not in info["Scanned"]
     assert adapter.load_state(view).truncated
+    assert "Pointers" not in info
+
+
+def test_follow_limited_scan_is_reported_apart_from_the_result_cap(settings, monkeypatch):
+    # Text of at most 8 bytes may be judged behind pointers: the UNICODE_STRING's 46 bytes are not read.
+    monkeypatch.setattr(adapter.core_scanner, "MAX_SCAN_FOLLOWED_BYTES", 8)
+    monkeypatch.setattr(adapter.core_scanner, "_FOLLOWED_FACTOR", 0)
+    view = make_view()
+    task = plugin.scan_view_command(view)
+    assert task.outcome.follow_limited and task.outcome.truncated
+    assert not task.outcome.capped and not task.outcome.limited and not task.outcome.cancelled
+    assert [r.value for r in task.results] == ["True", "[Set]"]  # the Delphi literals in the data itself
+    state = adapter.load_state(view)
+    info = dict(state.info)
+    assert info["Pointers"].startswith("not all followed") and "Results" not in info
+    assert "capped" not in " ".join(value for _key, value in state.info) and state.truncated
+    monkeypatch.undo()  # the default budgets
+    task = plugin.scan_view_command(view)
+    assert not task.outcome.truncated and "\\BaseNamedObjects\\Mutex" in [r.value for r in task.results]
+    assert "Pointers" not in dict(adapter.load_state(view).info)

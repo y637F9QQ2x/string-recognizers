@@ -6,7 +6,7 @@ import struct
 
 import pytest
 
-from _fixtures import BSTR_HELLO, DELPHI_ANSI_SET_X64, DELPHI_UNICODE_TRUE_X64, SHORT_TCOMPONENT, Image
+from _fixtures import BSTR_HELLO, DELPHI_ANSI_SET_X64, DELPHI_UNICODE_TRUE_X64, SHORT_TCOMPONENT, Image, Recorder
 from string_recognizers.core import prefixed
 from string_recognizers.core import scanner as scanner_module
 from string_recognizers.core.bstr import build_bstr
@@ -158,6 +158,72 @@ def test_rtti_tables_shared_by_many_vmts_are_walked_once(monkeypatch):
         (name, vmts[0] - 88) for name in names]
     assert len(polls) >= len(vmts) // 64  # polled per 64 VMTs, not only every 262144 slots
     assert scan(image.bytes(), base=BASE, config=config, should_cancel=lambda: True).cancelled
+
+
+def test_rtti_pass_at_the_follow_limit_keeps_its_names_and_skips_the_pointer_passes_after_it(monkeypatch):
+    """Every read of the RTTI pass counts toward the budget; when it runs out, the names found so far are kept,
+    the UNICODE_STRING pass follows no pointer, and the passes over the data still run."""
+    image = Image(BASE, 0x10000)
+    start = BASE + 0x100
+    vmts = [start + 88 + 40 * k for k in range(64)]  # VMTs 40 bytes apart: their slots interleave
+    names = [f"TClass{k:02d}" + "X" * 247 for k in range(len(vmts))]  # 255-character ShortStrings
+    for k, vmt in enumerate(vmts):
+        _vmt32(image, vmt, BASE + 0x4000 + 0x100 * k, names[k])
+    extra = vmts[-1] + 0x10
+    header, buffer = build_counted_unicode("\\Device\\HarddiskVolume1", buffer_address=BASE + 0xF000, ptrsize=4)
+    image.put(extra, header).put(BASE + 0xF000, buffer)
+    literal, chars = build_unicode_string("Delphi literal")
+    image.put(extra + 0x10, literal)
+    image.put(extra + 0x40, build_bstr("BSTR text"))
+    data = image.bytes()[start - BASE:extra + 0x80 - BASE]
+    config = ScanConfig(ptrsize=4, delphi_rtti=True, bstr=True)
+    memory = Recorder(FlatMemory(image.bytes(), BASE))
+    full = scan(data, base=start, config=config, memory=memory)
+    # Sorted by address: the structures in the data, then the names they point at.
+    assert not full.truncated and values(full) == ["\\Device\\HarddiskVolume1", "Delphi literal", "BSTR text"] + names
+    monkeypatch.setattr(scanner_module, "MAX_SCAN_FOLLOWED_BYTES", 1)  # four times the data: fewer than 64 VMTs read
+    memory.reads.clear()
+    outcome = scan(data, base=start, config=config, memory=memory)
+    assert outcome.follow_limited and outcome.truncated and not outcome.capped and not outcome.cancelled
+    found = values(outcome)
+    assert found[:2] == ["Delphi literal", "BSTR text"] and outcome.results[0].anchor == extra + 0x10 + chars
+    assert 0 < len(found) - 2 < len(names) and found[2:] == names[:len(found) - 2]  # the names read so far
+    assert sum(length for _address, length in memory.reads) <= 4 * len(data)
+    assert not [read for read in memory.reads if read[0] >= BASE + 0xF000]  # the UNICODE_STRING was not followed
+
+
+def test_rtti_scan_is_cancelled_by_the_per_vmt_poll():
+    image = Image(BASE, 0x10000)
+    vmts = [BASE + 0x1000 + 0x40 * k for k in range(70)]
+    for k, vmt in enumerate(vmts):
+        _vmt32(image, vmt, BASE + 0x3000 + 0x10 * k, f"TClass{k:02d}")
+    polls = []
+
+    def cancel():  # the first poll comes before the first read behind a pointer, the second after 64 VMTs
+        polls.append(1)
+        return len(polls) == 2
+
+    outcome = scan(image.bytes(), base=BASE, config=ScanConfig(ptrsize=4, delphi_rtti=True, **ONLY),
+                   should_cancel=cancel)
+    assert outcome.cancelled and len(polls) == 2
+    assert values(outcome) == [f"TClass{k:02d}" for k in range(63)]  # what the first 63 VMTs gave
+
+
+def test_literal_and_free_pascal_vmt_scans_poll_for_cancellation():
+    polls = []
+
+    def second_poll():
+        polls.append(1)
+        return len(polls) == 2
+
+    # 5000 short runs of FF bytes, each a literal candidate: the literal scan polls every 4096 candidates.
+    literals = (b"\xff" * 4 + bytes(4)) * 5000
+    assert scan(literals, config=ScanConfig(windows_structs=False), should_cancel=lambda: True).cancelled
+    # Free Pascal VMTs (InstanceSize, -InstanceSize, Parent, ClassName = nil): polled per 64 VMTs found.
+    fpc_vmts = (struct.pack("<qqQQ", 0x40, -0x40, 0, 0)) * 70
+    outcome = scan(fpc_vmts, base=BASE, config=ScanConfig(delphi_rtti=True, fpc=True, **ONLY),
+                   should_cancel=second_poll)
+    assert outcome.cancelled and len(polls) == 2 and outcome.results == ()
 
 
 def test_rtti_tables_with_broken_entries():

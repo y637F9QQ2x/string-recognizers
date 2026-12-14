@@ -84,8 +84,14 @@ def _read(kind: str, reader: ByteReader, offset: int, ptrsize: int, base: int, m
         raise ParseError(f"{name} text contains an embedded NUL character")
     if len(text) < min_length:
         raise ParseError(f"{name} text has {len(text)} characters; at least {min_length} are required")
+    return _result(kind, text, base + offset, ptrsize, length, maximum, buffer, encoding)
+
+
+def _result(kind: str, text: str, start: int, ptrsize: int, length: int, maximum: int, buffer: int,
+            encoding: str) -> RecognizedString:
+    """The result for the structure at ``start`` whose fields are ``length``, ``maximum`` and ``buffer``."""
     details = (("length", length), ("maximum_length", maximum), ("buffer", buffer))
-    start = base + offset
+    size = 16 if ptrsize == 8 else 8
     return RecognizedString(kind, text, start, start + size, start, buffer, length, encoding, details)
 
 

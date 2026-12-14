@@ -81,6 +81,22 @@ def test_ask_choice_validates_the_index():
         assert adapter.ask_choice("p", "t", ["a", "b"]) == expected
 
 
+def test_ask_choice_passes_labels_the_real_api_can_encode():
+    # Binary Ninja's get_choice_input encodes every choice with 'charmap' (Latin-1); the fake does the same.
+    with pytest.raises(UnicodeEncodeError):
+        bn.get_choice_input("p", "t", ["Привет"])
+    backslash = chr(92)
+    bn.queue_response("get_choice_input", 2)
+    assert adapter.ask_choice("p", "t", ["Привет", "日本語 €", "café", "a" + backslash + "b"]) == 2
+    (_name, (_prompt, _title, labels)) = bn.PROMPTS[-1]
+    assert len(labels) == 4 and all(label.isascii() for label in labels)
+    assert backslash + "u041f" in labels[0] and backslash + "u65e5" in labels[1] and backslash + "u20ac" in labels[1]
+    assert labels[2] == "caf" + backslash + "xe9" and labels[3] == "a" + backslash + "b"
+    bn.queue_response("get_choice_input", 1)
+    assert adapter.ask_choice("p", "t", ["plain", "ASCII"]) == 1
+    assert bn.PROMPTS[-1][1][2] == ["plain", "ASCII"]  # ASCII labels pass unchanged
+
+
 def test_view_memory():
     view = make_view()
     memory = adapter.ViewMemory(view)
@@ -201,6 +217,60 @@ def test_scan_view_stops_when_the_kept_text_is_too_long(monkeypatch):
     few = adapter.scan_view(view, ScanConfig(delphi=False, max_string_bytes=0x2000, max_results=2),
                             adapter.scan_ranges(view), max_bytes=1 << 30, chunk=0x400)
     assert few.capped and few.scanned < few.total and len(few.results) == 2
+
+
+def _hostile_pointer_view(monkeypatch, count=256, units=0x7FF):
+    """UNICODE_STRINGs that each point at their own place in one long text of three writing systems (rejected).
+
+    Returns the view, the range of the structures and the list of the lengths read behind their pointers.
+    """
+    letters = "".join(chr(c) for c in [*range(0x0410, 0x0430), *range(0x03B1, 0x03C9), *range(0x0561, 0x0586)])
+    text_at = BASE + 16 * count
+    headers = b"".join(struct.pack("<HHIQ", 2 * units, 2 * units, 0, text_at + 2 * k) for k in range(count))
+    text = (letters * ((units + count) // len(letters) + 1))[:units + count].encode("utf-16-le")
+    view = bn.BinaryView(headers + text, start=BASE, segments=None)
+    followed = []
+    real_read = view.read
+
+    def read(address, length):
+        if address >= text_at:
+            followed.append(length)
+        return real_read(address, length)
+
+    monkeypatch.setattr(view, "read", read)
+    return view, [(BASE, text_at)], followed
+
+
+def test_scan_view_bounds_the_reads_behind_hostile_pointers(monkeypatch):
+    view, ranges, followed = _hostile_pointer_view(monkeypatch)
+    budget = 0x4000
+    monkeypatch.setattr(core_scanner, "MAX_SCAN_FOLLOWED_BYTES", budget)
+    config = ScanConfig(delphi=False, max_string_bytes=0x1000)
+    progress = []
+    outcome = adapter.scan_view(view, config, ranges, max_bytes=1 << 30, chunk=0x400,
+                                progress=lambda done, total: progress.append((done, total)))
+    # Reported as its own limit, not as a result cap.
+    assert outcome.follow_limited and outcome.truncated and not outcome.capped
+    assert not outcome.limited and not outcome.cancelled and outcome.results == []
+    assert progress == [(0x400 * n, 0x1000) for n in (1, 2, 3, 4)]  # every window was scanned and reported
+    window = 0x400 + 0x1000 + 2 * adapter._WINDOW_PREFIX  # the most one window holds
+    assert 0 < sum(followed) <= 4 * max(budget, 4 * window)
+
+
+def test_scan_view_cancellation_is_noticed_while_following_pointers(monkeypatch):
+    view, ranges, followed = _hostile_pointer_view(monkeypatch)
+    monkeypatch.setattr(core_scanner, "_CANCEL_BYTES", 0x2000)
+    polls = []
+
+    def cancelled():
+        polls.append(sum(followed))
+        return sum(followed) >= 0x5000
+
+    outcome = adapter.scan_view(view, ScanConfig(delphi=False, max_string_bytes=0x1000), ranges, max_bytes=1 << 30,
+                                chunk=0x400, cancelled=cancelled)
+    assert outcome.cancelled and outcome.results == [] and outcome.scanned == 0x400  # in the first window
+    assert len(polls) > 2  # polled while the first window's pointers were followed
+    assert sum(followed) <= 0x5000 + 0x2000 + 0x1000  # within one slice (and one read) of the request
 
 
 def test_scan_view_reads_long_windows_in_pieces(monkeypatch):

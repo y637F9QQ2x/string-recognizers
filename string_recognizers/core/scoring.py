@@ -8,8 +8,9 @@ results whose text is unlikely to be human-readable.
 from __future__ import annotations
 
 import unicodedata
+from collections import Counter
 from types import MappingProxyType
-from typing import FrozenSet, Optional
+from typing import FrozenSet, Iterator, Optional, Set
 
 from .encodings import code_unit_size, normalize_encoding
 from .errors import ParseError
@@ -50,15 +51,26 @@ def is_printable_char(ch: str) -> bool:
     return ch.isprintable() or ch in _WHITESPACE_CONTROLS or unicodedata.category(ch) == "Zs"
 
 
+def _unprintable_counts(text: str) -> Iterator[int]:
+    """How often each distinct character of ``text`` that :func:`is_printable_char` rejects occurs in it.
+
+    The characters are counted in C (:class:`collections.Counter`), and each
+    distinct one is classified once.
+    """
+    for ch, count in Counter(text).items():
+        if not is_printable_char(ch):
+            yield count
+
+
 def printable_ratio(text: str) -> float:
     """Share of :func:`is_printable_char` characters (0.0 for an empty string)."""
     if not isinstance(text, str):
         raise TypeError(f"text must be a str, not {type(text).__name__}")
     if not text:
         return 0.0
-    if text.isascii() and text.isprintable():
+    if text.isprintable():  # one C call; is_printable_char accepts every character str.isprintable accepts
         return 1.0
-    return sum(1 for ch in text if is_printable_char(ch)) / len(text)
+    return (len(text) - sum(_unprintable_counts(text))) / len(text)
 
 
 def script_of(ch: str) -> Optional[str]:
@@ -75,7 +87,8 @@ def script_of(ch: str) -> Optional[str]:
 def script_groups(text: str) -> FrozenSet[str]:
     if text.isascii():
         return frozenset({"LATIN"}) if any(ch.isalpha() for ch in text) else frozenset()
-    return frozenset(group for group in map(script_of, text) if group is not None)
+    # Each distinct character once (dict.fromkeys runs in C); the set is the same.
+    return frozenset(group for group in map(script_of, dict.fromkeys(text)) if group is not None)
 
 
 def score_text(text: str) -> float:
@@ -111,18 +124,33 @@ def is_plausible_text(text: str, *, min_length: int = DEFAULT_MIN_LENGTH,
     if max_scripts < 0:
         raise ValueError("max_scripts must not be negative")
     check_bool(require_alnum, "require_alnum")
-    if len(text) < min_length or not text:
+    size = len(text)
+    if size < min_length or not text:
         return False
-    if printable_ratio(text) < ratio:
-        return False
+    if not text.isprintable():
+        # printable_ratio(text) < ratio, decided as soon as it is certain: (size - unprintable) / size, the same
+        # float expression, only falls as more unprintable characters are counted.
+        unprintable = 0
+        for count in _unprintable_counts(text):
+            unprintable += count
+            if (size - unprintable) / size < ratio:
+                return False
     if require_alnum and not any(ch.isalnum() for ch in text):
         return False
-    if max_scripts:
-        scripts = script_groups(text)
+    if max_scripts and not text.isascii():  # ASCII text has at most one writing system, Latin
         # Real text mixes Latin with at most one other writing system; random UTF-16 code units mostly land in
-        # the CJK and Hangul blocks and mix them.
-        if len(scripts) > max_scripts or len(scripts - {"LATIN"}) > 1:
-            return False
+        # the CJK and Hangul blocks and mix them.  The distinct characters are looked at in order of first
+        # appearance, and the first writing system too many decides.
+        groups: Set[str] = set()
+        others = 0
+        for ch in dict.fromkeys(text):
+            group = script_of(ch)
+            if group is None or group in groups:
+                continue
+            groups.add(group)
+            others += group != "LATIN"
+            if len(groups) > max_scripts or others > 1:
+                return False
     return True
 
 

@@ -186,7 +186,14 @@ def ask_text_default(prompt: str, title: str, default: str = "", help_text: str 
 
 
 def ask_choice(prompt: str, title: str, choices: Sequence[str]) -> Optional[int]:
-    index = bn.get_choice_input(prompt, title, list(choices))
+    """Index of the chosen entry of ``choices``, or ``None`` when cancelled.
+
+    Binary Ninja encodes each choice as Latin-1 ('charmap') and fails on any
+    other character, and its core reads the bytes as UTF-8, so every label is
+    passed as ASCII: other characters become Python backslash escapes.
+    """
+    labels = [str(choice).encode("ascii", "backslashreplace").decode("ascii") for choice in choices]
+    index = bn.get_choice_input(prompt, title, labels)
     if index is None or isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(choices):
         return None
     return index
@@ -315,10 +322,12 @@ class ViewScan:
     limited: bool = False  # stopped at max_bytes
     capped: bool = False  # more results than config.max_results; the rest were dropped
     cancelled: bool = False
+    # A window reached its budget for reads behind pointers and followed no more of them (the other passes ran).
+    follow_limited: bool = False
 
     @property
     def truncated(self) -> bool:
-        return self.limited or self.capped
+        return self.limited or self.capped or self.follow_limited
 
 
 def _read_window(memory: ViewMemory, address: int, length: int) -> bytes:
@@ -341,7 +350,9 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
     """Scan ``ranges`` of the view window by window (at most ``max_bytes`` in total).
 
     The scan stops (``capped``) once it kept more than twice ``max_results``
-    results or more than ``scanner.MAX_SCAN_CHARS`` characters of text.
+    results or more than ``scanner.MAX_SCAN_CHARS`` characters of text.  A
+    window that reaches its budget for reads behind pointers stops following
+    them, runs its other passes and sets ``follow_limited``; the scan goes on.
     """
     memory = ViewMemory(bv)
     is_cancelled = cancelled if cancelled is not None else (lambda: False)
@@ -353,12 +364,12 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
     found: List[RecognizedString] = []
     chars = 0
     done = 0
-    limited = capped = full = False
+    limited = capped = full = followed = False
     for start, end in ranges:
         pos = start
         while pos < end:
             if is_cancelled():
-                return ViewScan(resolve_overlaps(found), done, total, limited, capped, True)
+                return ViewScan(resolve_overlaps(found), done, total, limited, capped, True, followed)
             if done >= max_bytes:
                 limited = True
                 break
@@ -372,12 +383,13 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
             kept = [r for r in outcome.results if pos <= result_origin(r) < keep_end]
             found.extend(kept)
             chars += sum(len(r.value) for r in kept)
-            capped = capped or outcome.truncated
+            capped = capped or outcome.capped
+            followed = followed or outcome.follow_limited
             done += keep_end - pos
             if progress is not None:
                 progress(done, total)
             if outcome.cancelled:
-                return ViewScan(resolve_overlaps(found), done, total, limited, capped, True)
+                return ViewScan(resolve_overlaps(found), done, total, limited, capped, True, followed)
             pos = keep_end
             if len(found) > 2 * config.max_results or chars > core_scanner.MAX_SCAN_CHARS:
                 capped = full = True
@@ -388,7 +400,7 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
     if len(results) > config.max_results:
         results = results[:config.max_results]
         capped = True
-    return ViewScan(results, done, total, limited, capped, False)
+    return ViewScan(results, done, total, limited, capped, False, followed)
 
 
 def string_table_results(bv: Any, config: ScanConfig) -> List[RecognizedString]:

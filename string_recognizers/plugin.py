@@ -663,6 +663,10 @@ class ScanTask(bn.BackgroundTaskThread):
         )
         if outcome.capped:
             info += (("Results", f"capped at {config.max_results}; later strings were dropped"),)
+        if outcome.follow_limited:
+            info += (("Pointers", "not all followed: some windows reached the budget for reads behind pointers, so "
+                                  "strings found only through pointers there (UNICODE_STRING / ANSI_STRING, "
+                                  "std::string, RTTI names) may be missing"),)
         if newer:
             adapter.log("warn", adapter.NEWER_STATE_TEXT)
             _notify(f"{adapter.NEWER_STATE_TEXT} The scan result was not stored.")

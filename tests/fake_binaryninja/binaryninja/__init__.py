@@ -449,6 +449,10 @@ def get_text_line_input(prompt: str, title: str) -> Optional[bytes]:
 
 
 def get_choice_input(prompt: str, title: str, choices: List[str]) -> Optional[int]:
+    """Like the real API (interaction.py), every choice is encoded with 'charmap' (Latin-1): other characters
+    raise UnicodeEncodeError."""
+    for choice in choices:
+        str(choice).encode("charmap")
     return _answer("get_choice_input", (prompt, title, list(choices)))
 
 
