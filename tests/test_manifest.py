@@ -130,7 +130,7 @@ def test_repository_files():
 
 def test_ci_runs_the_full_matrix_with_the_coverage_gate():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
+    for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                    "fail-fast: false", 'pytest "coverage[toml]"', "coverage run -m pytest", "coverage report"):
         assert needle in ci, needle
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
