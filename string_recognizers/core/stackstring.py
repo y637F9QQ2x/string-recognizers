@@ -80,6 +80,7 @@ __all__ = [
     "DecodeGuess",
     "DecodedString",
     "Op",
+    "Recorded",
     "StackBlob",
     "StackString",
     "StackWrite",
@@ -979,6 +980,20 @@ class StackString:
     overwritten: bool = False  # True when a later write replaced (part of) it
 
 
+class Recorded(tuple):  # type: ignore[type-arg]
+    """A tuple (of overwritten block versions, or of the strings recovered from them) that also says, in
+    ``unrecorded``, how many overwrites came after :data:`MAX_SNAPSHOTS` versions or
+    :data:`_MAX_SNAPSHOT_BUILD_BYTES` bytes of them were recorded: the versions those overwrites replaced were
+    not recorded, so their strings were not examined (0: every overwrite was recorded)."""
+
+    unrecorded: int
+
+    def __new__(cls, items: Iterable[object] = (), unrecorded: int = 0) -> "Recorded":
+        self = super().__new__(cls, items)
+        self.unrecorded = unrecorded
+        return self
+
+
 @dataclass(frozen=True)
 class BlockDecoding:
     """The decoding :func:`recover_stack_strings_auto` chose for the block at stack ``offset``."""
@@ -1080,7 +1095,7 @@ class _Blocks:
 
 
 def assemble_stack_history(writes: Iterable[StackWrite], *, max_bytes: int = MAX_STACK_BYTES,
-                           ) -> Tuple[Tuple[StackBlob, ...], Tuple[StackBlob, ...]]:
+                           ) -> Tuple[Tuple[StackBlob, ...], Recorded]:
     """``(final blocks, overwritten blocks)`` of ``writes`` applied in order.
 
     A write that replaces a non-NUL byte with a different non-NUL byte (a
@@ -1092,7 +1107,9 @@ def assemble_stack_history(writes: Iterable[StackWrite], *, max_bytes: int = MAX
     overwrite in several stores therefore record no half-replaced versions.
     Writing a NUL terminator or zeroing a buffer records nothing.  At most
     :data:`MAX_SNAPSHOTS` distinct versions are kept, and recording stops
-    once :data:`_MAX_SNAPSHOT_BUILD_BYTES` bytes of versions were assembled.
+    once :data:`_MAX_SNAPSHOT_BUILD_BYTES` bytes of versions were assembled;
+    the overwritten blocks are a :class:`Recorded` whose ``unrecorded``
+    counts the overwrites after that.
     """
     _check_max_bytes(max_bytes)
     items = _materialize(writes)
@@ -1101,6 +1118,7 @@ def assemble_stack_history(writes: Iterable[StackWrite], *, max_bytes: int = MAX
     snapshots: List[StackBlob] = []
     seen = set()
     built = 0
+    unrecorded = 0
     for index, write in enumerate(items):
         replaced = []
         for k, value in enumerate(write.data):
@@ -1120,6 +1138,8 @@ def assemble_stack_history(writes: Iterable[StackWrite], *, max_bytes: int = MAX
                     if (blob.offset, blob.data) not in seen:
                         seen.add((blob.offset, blob.data))
                         snapshots.append(blob)
+                else:
+                    unrecorded += 1  # past the caps: the version this overwrite replaces is not recorded
             for cell in replaced:
                 blocks.mark_dirty(cell)
         for k, value in enumerate(write.data):
@@ -1129,7 +1149,7 @@ def assemble_stack_history(writes: Iterable[StackWrite], *, max_bytes: int = MAX
             cells[cell] = (value, index)
         if len(cells) > max_bytes:
             raise ParseError(f"stack writes cover more than {max_bytes} bytes")
-    return _blobs(cells), tuple(snapshots)
+    return _blobs(cells), Recorded(snapshots, unrecorded)
 
 
 def _blob(run: Sequence[int], cells: Dict[int, Tuple[int, int]]) -> StackBlob:
@@ -1174,12 +1194,14 @@ def _blocks_until_cancelled(final: Tuple[StackBlob, ...], overwritten: Tuple[Sta
 def recover_stack_strings(writes: Iterable[StackWrite], *, opcodes: Optional[Sequence[Tuple[str, Operand]]] = None,
                           min_length: int = 4, min_printable_ratio: float = DEFAULT_MIN_PRINTABLE_RATIO,
                           encodings: Sequence[str] = DEFAULT_ENCODINGS,
-                          should_cancel: Optional[Callable[[], bool]] = None) -> Tuple[StackString, ...]:
+                          should_cancel: Optional[Callable[[], bool]] = None) -> Recorded:
     """Strings in the stack blocks built by ``writes``, optionally after decode ``opcodes``.
 
     Overwritten versions of a block (see :func:`assemble_stack_history`)
     are searched too; their strings are marked ``overwritten`` unless the
-    final block holds the same string.  Index-dependent operations count
+    final block holds the same string.  The result is a :class:`Recorded`
+    tuple: ``unrecorded`` counts the overwrites past the version caps, whose
+    replaced versions were not searched.  Index-dependent operations count
     from the first byte of each contiguous block (see the ``skip`` and
     ``per_string`` directives).  ``should_cancel`` is polled before each
     block; once it returns true, the strings of the blocks done so far are
@@ -1193,18 +1215,19 @@ def recover_stack_strings(writes: Iterable[StackWrite], *, opcodes: Optional[Seq
     for blob, flag in _blocks_until_cancelled(final, overwritten, should_cancel):
         found += _blob_strings(blob, _run(ops, blob.data), items, bool(ops), flag, min_length,
                                min_printable_ratio, encodings)
-    return _unique(found)
+    return Recorded(_unique(found), overwritten.unrecorded)
 
 
 def recover_stack_strings_auto(writes: Iterable[StackWrite], *, min_length: int = 4,
                                min_printable_ratio: float = DEFAULT_MIN_PRINTABLE_RATIO,
                                encodings: Sequence[str] = DEFAULT_ENCODINGS,
                                should_cancel: Optional[Callable[[], bool]] = None,
-                               ) -> Tuple[Tuple[StackString, ...], Tuple[BlockDecoding, ...]]:
+                               ) -> Tuple[Recorded, Tuple[BlockDecoding, ...]]:
     """Like :func:`recover_stack_strings`, with each block decoded by its own :func:`guess_decoding`.
 
     Blocks without a convincing decoding contribute their undecoded
-    strings.  Returns the strings and the decoding chosen for each block
+    strings.  Returns the strings (a :class:`Recorded`, as
+    :func:`recover_stack_strings` does) and the decoding chosen for each block
     (of the blocks done so far when ``should_cancel``, polled before each
     block, returns true).
     """
@@ -1220,4 +1243,4 @@ def recover_stack_strings_auto(writes: Iterable[StackWrite], *, min_length: int 
             chosen.append(BlockDecoding(blob.offset, len(blob.data), guess))
         found += _blob_strings(blob, data, items, guess is not None, flag, min_length, min_printable_ratio,
                                encodings)
-    return _unique(found), tuple(chosen)
+    return Recorded(_unique(found), overwritten.unrecorded), tuple(chosen)

@@ -60,6 +60,7 @@ __all__ = [
     "detect_ansi_codepage",
     "detect_free_pascal",
     "function_il",
+    "has_stored_state",
     "is_big_endian",
     "is_pe",
     "load_last_ops",
@@ -82,6 +83,8 @@ __all__ = [
     "store_scan",
     "stored_state_is_newer",
     "string_table_results",
+    "string_tables",
+    "string_tables_note",
     "strip_stale_scan_comments",
     "type_fingerprint",
     "ui_enabled",
@@ -425,6 +428,30 @@ def string_table_results(bv: Any, config: ScanConfig) -> List[RecognizedString]:
     except Exception as exc:
         log("debug", f"string tables could not be read: {exc}")
         return []
+
+
+def string_tables(bv: Any, config: ScanConfig) -> pe.StringTables:
+    """The strings of a PE view's ``RT_STRING`` resources, with the blocks a cap left unread (empty for other
+    views)."""
+    try:
+        return pe.string_tables(ViewMemory(bv), int(bv.start), min_length=1,
+                                min_printable_ratio=config.min_printable_ratio)
+    except Exception as exc:
+        log("debug", f"string tables could not be read: {exc}")
+        return pe.StringTables(())
+
+
+def string_tables_note(tables: pe.StringTables) -> str:
+    """What a scan report says about string table data that a cap left unread ("" when nothing was left out)."""
+    parts = []
+    if tables.skipped:
+        parts.append(f"at least {tables.skipped} RT_STRING blocks were not read (a block larger than "
+                     f"{pe.MAX_RESOURCE_BYTES >> 20} MiB, or past {pe._MAX_STRING_TABLE_BYTES >> 20} MiB of string "
+                     "table data per image), so their strings are missing")
+    if tables.walk_limited:
+        parts.append(f"the resource directory walk stopped at its cap ({pe.MAX_RESOURCES} resources), so later "
+                     "string tables were not examined")
+    return "; ".join(parts)
 
 
 def recognize_at(bv: Any, address: int, config: ScanConfig) -> Tuple[RecognizedString, ...]:
@@ -796,6 +823,14 @@ def _read_state(bv: Any, quiet: bool = False) -> Tuple[State, bool]:
         if not quiet:
             log("warn", f"ignoring corrupt stored state: {exc}")
         return State(), False
+
+
+def has_stored_state(bv: Any) -> bool:
+    """Whether the database holds a stored state document; it is not parsed (parsing is the costly part)."""
+    try:
+        return isinstance(bv.query_metadata(STATE_KEY), str)
+    except Exception:
+        return False
 
 
 def load_state(bv: Any) -> State:

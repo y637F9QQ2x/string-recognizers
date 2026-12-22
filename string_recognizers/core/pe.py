@@ -8,7 +8,8 @@ name bytes read and data size, revisited directories are skipped, a
 malformed entry is skipped without losing the rest of the tree, and every
 malformed structure raises :class:`ParseError` (the public helpers return
 empty results instead).  The version resource search and the string table
-reader cap the work they do per image as well.
+reader cap the work they do per image as well; :func:`string_tables` says
+when a cap left string table data unread.
 
 References: Microsoft "PE Format" (``IMAGE_RESOURCE_DIRECTORY``,
 ``IMAGE_RESOURCE_DATA_ENTRY``), "STRINGTABLE resource" (16 strings per
@@ -34,10 +35,12 @@ __all__ = [
     "RT_STRING",
     "RT_VERSION",
     "ResourceEntry",
+    "StringTables",
     "detect_ansi_codepage",
     "is_pe_image",
     "read_resources",
     "string_table_strings",
+    "string_tables",
     "version_translations",
 ]
 
@@ -74,6 +77,28 @@ class ResourceEntry:
     rva: int
     size: int
     codepage: int
+
+
+@dataclass(frozen=True)
+class StringTables:
+    """What :func:`string_tables` found.
+
+    ``skipped``: ``RT_STRING`` blocks not read because of a cap (larger than
+    :data:`MAX_RESOURCE_BYTES`, or past :data:`_MAX_STRING_TABLE_BYTES` of
+    table data); their strings are missing.  ``walk_limited``: the resource
+    directory walk stopped at one of its caps (:data:`MAX_RESOURCES`
+    leaves, entries examined, name bytes), so further blocks may exist that
+    were never seen and ``skipped`` is a lower bound.
+    """
+
+    results: Tuple[RecognizedString, ...]
+    skipped: int = 0
+    walk_limited: bool = False
+
+    @property
+    def truncated(self) -> bool:
+        """Some string table data was not read."""
+        return bool(self.skipped) or self.walk_limited
 
 
 def _u16(raw: bytes, offset: int) -> int:
@@ -128,8 +153,9 @@ class _Full(Exception):
     """Raised inside the walk once :data:`MAX_RESOURCES` leaves were collected or a work budget is spent."""
 
 
-def _walk(memory: Memory, root: int) -> List[ResourceEntry]:
-    """The leaves of the tree at ``root``; a malformed entry is skipped, a malformed root raises ParseError."""
+def _walk(memory: Memory, root: int) -> Tuple[List[ResourceEntry], bool]:
+    """The leaves of the tree at ``root`` and whether the walk stopped at a cap; a malformed entry is skipped, a
+    malformed root raises ParseError."""
     found: List[ResourceEntry] = []
     seen: Set[int] = set()
     names: Dict[int, str] = {}
@@ -186,20 +212,25 @@ def _walk(memory: Memory, root: int) -> List[ResourceEntry]:
     try:
         directory(0, 0, ())
     except _Full:
-        pass
-    return found
+        return found, True
+    return found, False
 
 
-def read_resources(memory: Memory, base: int) -> List[ResourceEntry]:
-    """Every resource of the PE image mapped at ``base`` (empty when there are none or the image is malformed)."""
+def _resources(memory: Memory, base: int) -> Tuple[List[ResourceEntry], bool]:
+    """:func:`read_resources` and whether the walk stopped at a cap."""
     check_base(base)
     try:
         rva, size = _resource_directory(memory, base)
         if not rva or not size:
-            return []
+            return [], False
         return _walk(memory, base + rva)
     except ParseError:
-        return []
+        return [], False
+
+
+def read_resources(memory: Memory, base: int) -> List[ResourceEntry]:
+    """Every resource of the PE image mapped at ``base`` (empty when there are none or the image is malformed)."""
+    return _resources(memory, base)[0]
 
 
 def _resource_data(memory: Memory, base: int, entry: ResourceEntry) -> Optional[bytes]:
@@ -265,23 +296,37 @@ def string_table_strings(memory: Memory, base: int, *, min_length: int = 1,
     ID ``(n - 1) * 16 + i``, recorded with the block's language.  A block
     that several leaves share is read once (for the first of them), and the
     reading stops after :data:`_MAX_STRING_TABLE_BYTES` bytes of table data.
+    :func:`string_tables` also says whether a cap left blocks unread.
     """
-    entries = read_resources(memory, base) if resources is None else resources
+    return list(string_tables(memory, base, min_length=min_length, min_printable_ratio=min_printable_ratio,
+                              resources=resources).results)
+
+
+def string_tables(memory: Memory, base: int, *, min_length: int = 1,
+                  min_printable_ratio: float = DEFAULT_MIN_PRINTABLE_RATIO,
+                  resources: Optional[List[ResourceEntry]] = None) -> StringTables:
+    """The strings of :func:`string_table_strings`, with the blocks a cap left unread (see :class:`StringTables`)."""
+    entries, walk_limited = _resources(memory, base) if resources is None else (resources, False)
     found: List[RecognizedString] = []
     read: Set[Tuple[int, int]] = set()
     total = 0
+    skipped = 0
     for entry in entries:
         if entry.type != RT_STRING or not isinstance(entry.name, int) or not 1 <= entry.name <= 4096:
             continue
         if (entry.rva, entry.size) in read:
             continue  # the same block again: its strings were already reported
         read.add((entry.rva, entry.size))
+        if total > _MAX_STRING_TABLE_BYTES or entry.size > MAX_RESOURCE_BYTES:
+            skipped += 1  # past the per-image cap, or a block above the per-resource cap: not read
+            continue
         data = _resource_data(memory, base, entry)
         if data is None:
             continue
         total += len(data)
         if total > _MAX_STRING_TABLE_BYTES:
-            break
+            skipped += 1
+            continue
         pos = 0
         for index in range(16):
             if pos + 2 > len(data):
@@ -305,4 +350,4 @@ def string_table_strings(memory: Memory, base: int, *, min_length: int = 1,
                                                   start + 2, 2 * count, "utf-16-le", details))
             pos = end
     found.sort(key=lambda r: r.start)
-    return found
+    return StringTables(tuple(found), skipped, walk_limited)

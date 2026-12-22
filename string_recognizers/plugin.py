@@ -23,9 +23,9 @@ from .core.report import (auto_decoded_markdown, decoded_markdown, escape_text, 
                           iter_results_json, md_escape, recognition_markdown, results_markdown, results_plaintext,
                           stack_markdown)
 from .core.scanner import ScanConfig, resolve_overlaps
-from .core.stackstring import (DecodeCancelled, DecodedString, Op, StackString, decode_bytes, extract_strings,
-                               format_opcodes, operation_names, parse_opcodes, rank_decodings, recover_stack_strings,
-                               recover_stack_strings_auto)
+from .core.stackstring import (MAX_SNAPSHOTS, DecodeCancelled, DecodedString, Op, StackString, decode_bytes,
+                               extract_strings, format_opcodes, operation_names, parse_opcodes, rank_decodings,
+                               recover_stack_strings, recover_stack_strings_auto)
 from .core.storage import MAX_STORED_VALUE_CHARS
 
 __all__ = [
@@ -39,7 +39,9 @@ __all__ = [
     "DecodeTask",
     "ExportTask",
     "Options",
+    "RecognizeTask",
     "ScanTask",
+    "ShowReportTask",
     "StackStringsTask",
     "annotate_last_command",
     "clear_command",
@@ -556,14 +558,24 @@ class LastScan(NamedTuple):
         return not self.in_session and self.omitted != 0
 
 
-def _last_scan(bv: Any) -> LastScan:
-    """This session's full results of the last scan, else the stored (possibly cut) ones."""
+def _cached_scan(bv: Any) -> Optional[LastScan]:
+    """This session's full results of the last scan, or ``None`` when this session has none for ``bv``."""
     key = adapter.view_key(bv)
     with _LOCK:
         cached = _LAST_SCANS.get(key)
         _touch(_LAST_SCANS, key, MAX_CACHED_SCANS)
+    return None if cached is None else LastScan(cached[0], cached[1], True)
+
+
+def _last_scan(bv: Any) -> LastScan:
+    """This session's full results of the last scan, else the stored (possibly cut) ones.
+
+    Loading the stored ones parses the whole stored document (up to
+    ``MAX_DOCUMENT_CHARS`` characters): call it from a background task.
+    """
+    cached = _cached_scan(bv)
     if cached is not None:
-        return LastScan(cached[0], cached[1], True)
+        return cached
     state = adapter.load_state(bv)
     return LastScan(state.results, state.info, False, state.omitted)
 
@@ -629,8 +641,13 @@ class ScanTask(bn.BackgroundTaskThread):
         results = list(outcome.results)
         is_pe = adapter.is_pe(self.bv)
         kinds = [kind for kind in options.kinds() if is_pe or kind != "PE string tables"]
+        tables_note = ""
         if options.scan_string_tables and is_pe:
-            results = resolve_overlaps(results + adapter.string_table_results(self.bv, config))
+            tables = adapter.string_tables(self.bv, config)
+            tables_note = adapter.string_tables_note(tables)
+            if tables_note:
+                adapter.log("warn", f"string tables: {tables_note}")
+            results = resolve_overlaps(results + list(tables.results))
             if len(results) > config.max_results:
                 results = results[:config.max_results]
                 outcome.capped = True
@@ -668,9 +685,11 @@ class ScanTask(bn.BackgroundTaskThread):
                                   "strings found only through pointers there (UNICODE_STRING / ANSI_STRING, "
                                   "std::string, RTTI names) may be missing"),)
         if outcome.work_limited:
-            info += (("Work", "limited: in some windows the UNICODE_STRING / ANSI_STRING, BSTR or length-prefix "
-                              "chain search rejected its budget of text and stopped, so strings of those kinds may "
-                              "be missing there"),)
+            info += (("Work", "limited: in some windows the UNICODE_STRING / ANSI_STRING, BSTR, length-prefix "
+                              "chain, std::string or Delphi heap-string search rejected its budget of text and "
+                              "stopped, so strings of those kinds may be missing there"),)
+        if tables_note:
+            info += (("String tables", tables_note),)
         if newer:
             adapter.log("warn", adapter.NEWER_STATE_TEXT)
             _notify(f"{adapter.NEWER_STATE_TEXT} The scan result was not stored.")
@@ -697,6 +716,14 @@ def _recover(writes: Sequence[Any], options: Options, opcodes: Optional[Tuple[Op
                                           should_cancel=should_cancel)
     return recover_stack_strings(writes, opcodes=opcodes, min_length=options.min_length,
                                  min_printable_ratio=options.min_printable_ratio, should_cancel=should_cancel), ()
+
+
+def _unrecorded_note(count: int) -> str:
+    """What a stack-string report says about overwrites past the version caps ("" when there were none)."""
+    if not count:
+        return ""
+    return (f"{count} overwrites of stack buffers came after the cap on recorded versions ({MAX_SNAPSHOTS} versions "
+            "or 16 MiB), so the strings they replaced were not examined")
 
 
 def _offer_analysis(bv: Any, func: Any, reason: str) -> None:
@@ -758,6 +785,9 @@ class StackStringsTask(bn.BackgroundTaskThread):
         if self.cancelled:
             adapter.log("warn", f"{func.name}: stack-string recovery cancelled; nothing was annotated")
             return
+        unrecorded = _unrecorded_note(getattr(self.strings, "unrecorded", 0))
+        if unrecorded:
+            adapter.log("warn", f"{func.name}: {unrecorded}")
         if options.add_comments:
             changed = adapter.apply_stack_strings(self.bv, func, self.strings)
             annotated = f"{changed} comments changed ({len(self.strings)} strings)"
@@ -774,6 +804,8 @@ class StackStringsTask(bn.BackgroundTaskThread):
                 context.append(f"Loads from writable memory ignored (not constants): {collected.writable_loads}")
             if collected.capped:
                 context.append("Stopped at the stack-write cap; later writes were not read")
+            if unrecorded:
+                context.append(unrecorded[0].upper() + unrecorded[1:])
             if operations:
                 context.append(f"Decode operations: {operations}")
             if self.auto:
@@ -795,6 +827,7 @@ class AllStackStringsTask(bn.BackgroundTaskThread):
         self.found: List[Tuple[Any, Tuple[StackString, ...]]] = []
         self.skipped: List[str] = []
         self.errors = 0
+        self.unrecorded = 0  # overwrites past the version caps, over all functions
         self.completed = False
 
     def run(self) -> None:
@@ -830,6 +863,7 @@ class AllStackStringsTask(bn.BackgroundTaskThread):
                 continue
             if self.cancelled:
                 break
+            self.unrecorded += getattr(strings, "unrecorded", 0)
             if strings:
                 self.found.append((func, strings))
         cancelled = bool(self.cancelled)
@@ -843,6 +877,9 @@ class AllStackStringsTask(bn.BackgroundTaskThread):
             annotated = "nothing (addComments is off)"
         adapter.log("info", f"stack strings: {total} in {len(self.found)} of {examined} functions examined; "
                             f"annotated: {annotated}")
+        unrecorded = _unrecorded_note(self.unrecorded)
+        if unrecorded:
+            adapter.log("warn", f"stack strings: {unrecorded}")
         if cancelled:
             _notify(f"Stack-string recovery was cancelled after {examined} of {len(functions)} functions; "
                     "nothing was annotated.")
@@ -855,6 +892,8 @@ class AllStackStringsTask(bn.BackgroundTaskThread):
                 context.append(f"Skipped (no MLIL or analysis skipped): {len(self.skipped)}")
             if self.errors:
                 context.append(f"Functions above the stack-write caps: {self.errors}")
+            if unrecorded:
+                context.append(unrecorded[0].upper() + unrecorded[1:])
             names = {item.address: func.name for func, strings in self.found for item in strings}
             flat = [item for _func, strings in self.found for item in strings]
             text = stack_markdown(flat, title=title, context=context, show_function=names)
@@ -943,11 +982,18 @@ def _refuse_newer_state(bv: Any) -> bool:
     return True
 
 
-class AnnotateLastTask(bn.BackgroundTaskThread):
-    """Annotate the results of the last scan (cancellable; what was done is recorded)."""
+_NO_STORED_RESULTS = "There are no stored scan results; run 'Scan View' or 'Scan View (Report Only)' first."
 
-    def __init__(self, bv: Any, last: "LastScan", options: Options) -> None:
-        super().__init__(f"{MENU}: annotating {len(last.results)} strings", True)
+
+class AnnotateLastTask(bn.BackgroundTaskThread):
+    """Annotate the results of the last scan (cancellable; what was done is recorded).
+
+    With ``last=None`` the task loads them from the database first.
+    """
+
+    def __init__(self, bv: Any, last: Optional["LastScan"], options: Options) -> None:
+        count = "the last scan's" if last is None else str(len(last.results))
+        super().__init__(f"{MENU}: annotating {count} strings", True)
         self.bv = bv
         self.last = last
         self.options = options
@@ -960,6 +1006,11 @@ class AnnotateLastTask(bn.BackgroundTaskThread):
             _failed("Annotate Last Scan Results", exc)
 
     def _run(self) -> None:
+        if self.last is None:
+            self.last = _last_scan(self.bv)  # parses the stored state here, not on the UI thread
+            if not self.last.results:
+                _notify(_NO_STORED_RESULTS)
+                return
         if _refuse_newer_state(self.bv):
             return
         results = self.last.results
@@ -970,10 +1021,13 @@ class AnnotateLastTask(bn.BackgroundTaskThread):
 
 
 def annotate_last_command(bv: Any) -> Optional[AnnotateLastTask]:
-    """Command: annotate the results of the last scan with the current settings (in a background task)."""
-    last = _last_scan(bv)
-    if not last.results:
-        _notify("There are no stored scan results; run 'Scan View' or 'Scan View (Report Only)' first.")
+    """Command: annotate the results of the last scan with the current settings (in a background task).
+
+    Results this session does not hold are loaded from the database by the task.
+    """
+    last = _cached_scan(bv)
+    if (last is not None and not last.results) or (last is None and not adapter.has_stored_state(bv)):
+        _notify(_NO_STORED_RESULTS)
         return None
     options = Options.from_settings(bv)
     if not options.annotates:
@@ -1032,22 +1086,51 @@ def recognize_at_command(bv: Any, address: int) -> Tuple[RecognizedString, ...]:
         labels = [f'{r.label} at {r.anchor:#x}: "{escape_text(r.value, 60)}"' for r in results]
         index = adapter.ask_choice(f"Several layouts match at {address:#x}. Annotate:", MENU, labels)
         chosen = None if index is None else results[index]
-    if chosen is None:
-        note = "Nothing annotated (choice cancelled)"
-    elif not options.annotates:
-        note = f"Nothing annotated: {_ALL_OFF}"
-    else:
-        summary = adapter.apply_results(bv, [chosen], comments=options.add_comments,
-                                        define_types=options.define_data_vars, structures=options.define_structures,
-                                        tags=options.add_tags)
-        note = f"Annotated {chosen.label} at {chosen.anchor:#x}: {_summary_text(summary)}"
-        if summary.unrecorded:
-            _notify(adapter.unrecorded_text(summary.unrecorded))
-    adapter.log("info", f"{address:#x}: {note}" + (f' "{escape_text(chosen.value)}"' if chosen is not None else ""))
-    if options.show_report:
-        text = recognition_markdown(address, results, context=context + [note])
-        adapter.show_report(bv, f"{MENU}: {address:#x}", text, text)
+    RecognizeTask(bv, address, results, chosen, options, context).start()
     return results
+
+
+class RecognizeTask(bn.BackgroundTaskThread):
+    """Annotate the string 'Recognize String at Address' chose and show its report.
+
+    Recording the annotation rewrites the stored state, which after a large
+    scan takes seconds, so it does not run on the UI thread.
+    """
+
+    def __init__(self, bv: Any, address: int, results: Tuple[RecognizedString, ...],
+                 chosen: Optional[RecognizedString], options: Options, context: List[str]) -> None:
+        super().__init__(f"{MENU}: annotating {address:#x}", True)
+        self.bv = bv
+        self.address = address
+        self.results = results
+        self.chosen = chosen
+        self.options = options
+        self.context = context
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:
+            _failed("Recognize String at Address", exc)
+
+    def _run(self) -> None:
+        bv, address, chosen, options = self.bv, self.address, self.chosen, self.options
+        if chosen is None:
+            note = "Nothing annotated (choice cancelled)"
+        elif not options.annotates:
+            note = f"Nothing annotated: {_ALL_OFF}"
+        else:
+            summary = adapter.apply_results(bv, [chosen], comments=options.add_comments,
+                                            define_types=options.define_data_vars,
+                                            structures=options.define_structures, tags=options.add_tags,
+                                            cancelled=lambda: bool(self.cancelled))
+            note = f"Annotated {chosen.label} at {chosen.anchor:#x}: {_summary_text(summary)}"
+            if summary.unrecorded:
+                _notify(adapter.unrecorded_text(summary.unrecorded))
+        adapter.log("info", f"{address:#x}: {note}" + (f' "{escape_text(chosen.value)}"' if chosen is not None else ""))
+        if options.show_report:
+            text = recognition_markdown(address, self.results, context=self.context + [note])
+            adapter.show_report(bv, f"{MENU}: {address:#x}", text, text)
 
 
 def stack_strings_command(bv: Any, func: Any) -> StackStringsTask:
@@ -1197,28 +1280,56 @@ def decode_range_auto_command(bv: Any, start: int, length: int) -> DecodeTask:
     return task
 
 
+class ShowReportTask(bn.BackgroundTaskThread):
+    """Load the last scan (from the database when this session does not hold it), build its report and show it."""
+
+    def __init__(self, bv: Any) -> None:
+        super().__init__(f"{MENU}: loading the last scan report", True)
+        self.bv = bv
+        self.markdown = ""
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:
+            _failed("Show Last Scan Report", exc)
+
+    def _run(self) -> None:
+        bv = self.bv
+        last = _last_scan(bv)
+        if self.cancelled:
+            return
+        results = last.results
+        title = f"{MENU}: last scan of {_view_name(bv)}"
+        context = [f"{key}: {value}" for key, value in last.info]
+        if not last.info:
+            context.append("No scan has been stored in this database yet; run 'Scan View' first.")
+        elif not last.in_session:
+            context.append(f"Loaded {_stored_note(last)}")
+        hint = " Use 'Export Last Scan...' to save all of them."
+        markdown = results_markdown(results, title=title, context=context, more_hint=hint)
+        adapter.show_report(bv, title, markdown, results_plaintext(results, title=title, context=context,
+                                                                   more_hint=hint))
+        self.markdown = markdown
+
+
 def show_last_report_command(bv: Any) -> str:
-    """Command: show the stored report of the last view scan."""
-    last = _last_scan(bv)
-    results = last.results
-    title = f"{MENU}: last scan of {_view_name(bv)}"
-    context = [f"{key}: {value}" for key, value in last.info]
-    if not last.info:
-        context.append("No scan has been stored in this database yet; run 'Scan View' first.")
-    elif not last.in_session:
-        context.append(f"Loaded {_stored_note(last)}")
-    hint = " Use 'Export Last Scan...' to save all of them."
-    markdown = results_markdown(results, title=title, context=context, more_hint=hint)
-    adapter.show_report(bv, title, markdown, results_plaintext(results, title=title, context=context,
-                                                               more_hint=hint))
-    return markdown
+    """Command: show the stored report of the last view scan (loaded and built in a background task).
+
+    Returns the report's Markdown when the task has already finished (as it
+    has with a synchronous task runner), else "".
+    """
+    task = ShowReportTask(bv)
+    task.start()
+    return task.markdown
 
 
 class ExportTask(bn.BackgroundTaskThread):
     """Write the last scan's results to ``path`` as CSV or JSON, piece by piece (cancellable)."""
 
-    def __init__(self, bv: Any, last: "LastScan", path: str) -> None:
-        super().__init__(f"{MENU}: exporting {len(last.results)} strings", True)
+    def __init__(self, bv: Any, last: Optional["LastScan"], path: str) -> None:
+        count = "the last scan's" if last is None else str(len(last.results))
+        super().__init__(f"{MENU}: exporting {count} strings", True)
         self.bv = bv
         self.last = last
         self.path = path
@@ -1231,6 +1342,11 @@ class ExportTask(bn.BackgroundTaskThread):
             _failed("Export Last Scan", exc)
 
     def _run(self) -> None:
+        if self.last is None:
+            self.last = _last_scan(self.bv)  # parses the stored state here, not on the UI thread
+            if not self.last.results:
+                _notify(_NO_EXPORT_RESULTS)
+                return
         last, path = self.last, self.path
         as_json = path.lower().endswith(".json")
         pieces: Iterable[str] = iter_results_json(last.results, last.info) if as_json else iter_results_csv(
@@ -1250,11 +1366,17 @@ class ExportTask(bn.BackgroundTaskThread):
         _notify(message)
 
 
+_NO_EXPORT_RESULTS = "There are no scan results to export; run 'Scan View' or 'Scan View (Report Only)' first."
+
+
 def export_last_command(bv: Any) -> Optional[ExportTask]:
-    """Command: save the last scan's results as CSV or JSON (written in a background task)."""
-    last = _last_scan(bv)
-    if not last.results:
-        _notify("There are no scan results to export; run 'Scan View' or 'Scan View (Report Only)' first.")
+    """Command: save the last scan's results as CSV or JSON (written in a background task).
+
+    Results this session does not hold are loaded from the database by the task.
+    """
+    last = _cached_scan(bv)
+    if (last is not None and not last.results) or (last is None and not adapter.has_stored_state(bv)):
+        _notify(_NO_EXPORT_RESULTS)
         return None
     default = f"{PurePosixPath(_view_name(bv)).stem}-strings.csv"
     path = adapter.ask_save_filename("Export the last scan (.csv or .json)", "CSV (*.csv);;JSON (*.json)", default)

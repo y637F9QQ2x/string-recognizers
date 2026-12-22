@@ -15,6 +15,7 @@ from _fixtures import DELPHI_ANSI_SET_X64, DELPHI_UNICODE_TRUE_X64, Image
 from _pe import pe_image, string_table_block, version_resource
 from string_recognizers import bn_adapter as adapter
 from string_recognizers import plugin
+from string_recognizers.core import stackstring
 from string_recognizers.core.delphi import build_ansi_string, build_fpc_string
 from string_recognizers.core.errors import ParseError
 from string_recognizers.core.report import MARKER
@@ -735,3 +736,134 @@ def test_windows_paths_give_the_file_name_on_every_os(settings):
     assert default == "a-strings.csv"
     assert plugin._view_name(make_view(filename="/tmp/samples/b.bin")) == "b.bin"
     assert plugin._view_name(make_view(filename="")) == "view"
+
+
+# --------------------------------------------------------------------------- caps reported, work off the UI thread
+
+
+def _pe_view(image):
+    return bn.BinaryView(bytes(image), start=BASE, segments=[bn.Segment(BASE, BASE + len(image),
+                                                                        bn.SegmentFlag.SegmentReadable)])
+
+
+def test_string_table_caps_are_warned_about_and_reported(settings, monkeypatch):
+    bn.STATE["ui"] = True
+    image = pe_image([(6, n, 0x0409, string_table_block([f"Resource string {n}"]), 0) for n in range(1, 4)],
+                     size=0x4000)
+    view = _pe_view(image)
+    task = plugin.scan_view_command(view)
+    assert len(task.results) == 3 and "String tables" not in dict(adapter.load_state(view).info)
+    monkeypatch.setattr(adapter.pe, "MAX_RESOURCE_BYTES", 8)  # no block fits
+    bn.LOG.clear()
+    task = plugin.scan_view_command(view)
+    assert task.results == ()
+    note = dict(adapter.load_state(view).info)["String tables"]
+    assert "at least 3 RT_STRING blocks were not read" in note
+    assert any(level == "warn" and "at least 3 RT_STRING blocks" in text for level, text, *_rest in bn.LOG)
+    assert "at least 3 RT\\_STRING blocks were not read" in bn.REPORTS[-1][2]  # Markdown-escaped
+    monkeypatch.setattr(adapter.pe, "MAX_RESOURCE_BYTES", 1 << 20)
+    monkeypatch.setattr(adapter.pe, "MAX_RESOURCES", 1)
+    plugin.scan_view_command(view)
+    assert "resource directory walk stopped at its cap" in dict(adapter.load_state(view).info)["String tables"]
+
+
+def test_string_tables_of_an_unreadable_view_read_as_empty():
+    class Broken:
+        start = 0
+
+        def read(self, address, length):
+            raise RuntimeError("no memory")
+
+    tables = adapter.string_tables(Broken(), plugin.ScanConfig())
+    assert tables.results == () and not tables.truncated and adapter.string_tables_note(tables) == ""
+
+
+def _stack_overwrite_function(view, count):
+    """``count`` successive four-letter strings written over one stack buffer."""
+    words = [bytes((0x41 + n % 26, 0x42 + n % 25, 0x43 + n % 24, 0x44 + n % 23)) for n in range(count)]
+    instructions = [il.set_var(il.stack_var(-0x40), il.const(int.from_bytes(word, "little")), 4, 0x401200 + 4 * n)
+                    for n, word in enumerate(words)]
+    return il.function(view, 0x401200, instructions, name="sub_401200")
+
+
+def test_unrecorded_stack_overwrites_are_warned_about_and_reported(settings, monkeypatch):
+    bn.STATE["ui"] = True
+    monkeypatch.setattr(stackstring, "MAX_SNAPSHOTS", 2)
+    view = make_view()
+    func = _stack_overwrite_function(view, 6)
+    bn.LOG.clear()
+    task = plugin.stack_strings_command(view, func)
+    assert task.completed and task.strings.unrecorded == 3
+    assert any(level == "warn" and "3 overwrites of stack buffers" in text for level, text, *_rest in bn.LOG)
+    assert "3 overwrites of stack buffers came after the cap" in bn.REPORTS[-1][2]
+    bn.LOG.clear()
+    sweep = plugin.stack_strings_all_command(view)
+    assert sweep.completed and sweep.unrecorded == 3
+    assert any(level == "warn" and "3 overwrites of stack buffers" in text for level, text, *_rest in bn.LOG)
+    assert "3 overwrites of stack buffers came after the cap" in bn.REPORTS[-1][2]
+
+
+def _inside_a_task():
+    import sys
+    frame = sys._getframe(1)
+    while frame is not None:
+        if isinstance(frame.f_locals.get("self"), bn.BackgroundTaskThread):
+            return True
+        frame = frame.f_back
+    return False
+
+
+def _spy(monkeypatch, name):
+    calls = []
+    real = getattr(adapter, name)
+
+    def spied(*args, **kwargs):
+        calls.append(_inside_a_task())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, name, spied)
+    return calls
+
+
+def test_recognize_at_annotates_in_a_background_task(settings, monkeypatch):
+    view = make_view()
+    calls = _spy(monkeypatch, "apply_results")
+    results = plugin.recognize_at_command(view, TEXT + 0x1C)
+    assert results[0].value == "True" and view.comments[TEXT + 0x1C].startswith(MARKER)
+    assert calls == [True]
+
+
+def test_stored_scans_are_loaded_in_background_tasks(settings, monkeypatch, tmp_path):
+    bn.STATE["ui"] = True
+    view = make_view()
+    plugin.scan_report_only_command(view)
+    plugin._reset_caches()  # a new session: the results are only in the database
+    loads = _spy(monkeypatch, "load_state")
+    report = plugin.show_last_report_command(view)
+    assert "Loaded from the database" in report and "Mutex" in report
+    task = plugin.annotate_last_command(view)
+    assert task.summary is not None and task.summary.comments == 3
+    target = tmp_path / "stored.csv"
+    bn.queue_response("get_save_filename_input", str(target))
+    assert plugin.export_last_command(view).completed and "Mutex" in target.read_text(encoding="utf-8")
+    assert loads and all(loads), loads  # every parse of the stored state ran inside a task
+    fresh = make_view(filename="fresh.exe")
+    bn.MESSAGES.clear()
+    assert plugin.annotate_last_command(fresh) is None and plugin.export_last_command(fresh) is None
+    assert [text for _title, text, _buttons, _icon in bn.MESSAGES] == [plugin._NO_STORED_RESULTS,
+                                                                        plugin._NO_EXPORT_RESULTS]
+
+
+def test_a_stored_scan_without_results_is_reported_by_the_tasks(settings, tmp_path):
+    bn.STATE["ui"] = True
+    view = make_view()
+    adapter.save_state(view, State())  # a stored state document with no results
+    bn.MESSAGES.clear()
+    task = plugin.annotate_last_command(view)
+    assert task is not None and task.summary is None
+    target = tmp_path / "unused.csv"
+    bn.queue_response("get_save_filename_input", str(target))
+    export = plugin.export_last_command(view)
+    assert export is not None and not export.completed and not target.exists()
+    assert [text for _title, text, _buttons, _icon in bn.MESSAGES] == [plugin._NO_STORED_RESULTS,
+                                                                        plugin._NO_EXPORT_RESULTS]

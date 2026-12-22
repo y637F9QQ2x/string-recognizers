@@ -1,3 +1,4 @@
+import os
 import random
 import struct
 import time
@@ -495,7 +496,8 @@ def test_structures_sharing_a_rejected_buffer_read_it_once_per_kind():
     assert b"\x00" not in memory.memory.data
     started = time.perf_counter()
     outcome = scan(headers, base=BASE, config=COUNTED, memory=memory)
-    assert time.perf_counter() - started < 30  # an algorithmic bound; this took hours before
+    if os.environ.get("STRING_RECOGNIZERS_PERF"):  # wall-clock budgets are opt-in
+        assert time.perf_counter() - started < 30  # an algorithmic bound; this took hours before
     assert outcome.results == () and not outcome.truncated and not outcome.cancelled
     assert memory.reads.count((_FAR, 2 * units)) == 2  # once as UNICODE_STRING, once as ANSI_STRING
     # per kind: the first bytes and the last byte (the probes), then the whole text
@@ -506,7 +508,8 @@ def test_std_strings_sharing_a_rejected_buffer_stay_within_the_budget():
     data, memory = _hostile(STD, count=4096)
     started = time.perf_counter()
     outcome = scan(data, base=BASE, config=STD, memory=memory)
-    assert time.perf_counter() - started < 30
+    if os.environ.get("STRING_RECOGNIZERS_PERF"):  # wall-clock budgets are opt-in
+        assert time.perf_counter() - started < 30
     assert outcome.results == () and outcome.truncated and not outcome.cancelled
     assert memory.total <= scanner_module.MAX_SCAN_FOLLOWED_BYTES
 

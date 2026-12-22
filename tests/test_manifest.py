@@ -93,7 +93,7 @@ def test_name_and_description(manifest):
 
 
 def test_version(manifest):
-    assert VERSION_RE.match(manifest["version"]) and manifest["version"] == "1.0.3"
+    assert VERSION_RE.match(manifest["version"]) and manifest["version"] == "1.0.4"
     from string_recognizers import __version__
 
     assert __version__ == manifest["version"]
@@ -133,8 +133,34 @@ def test_ci_runs_the_full_matrix_with_the_coverage_gate():
     for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                    "fail-fast: false", 'pytest "coverage[toml]"', "coverage run -m pytest", "coverage report"):
         assert needle in ci, needle
+    assert "macos" not in ci.lower()  # macOS runners are not in the matrix (they get cancelled under load)
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "Vector35/plugin_actions@v1" in release and "workflow_dispatch" in release
+
+
+def test_longdescription_says_what_report_only_scans_store():
+    long = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))["longdescription"]
+    assert "without changing anything" not in long  # the result is stored in the database
+    assert "*Scan View (Report Only)* previews without changing comments, types or tags (the result is stored" in long
+
+
+def test_wall_clock_budgets_are_opt_in():
+    """Every assertion on an elapsed time is gated behind STRING_RECOGNIZERS_PERF (shared CI runners are slow)."""
+    clock = re.compile(r"time\.(?:monotonic|perf_counter|process_time)\(\)\s*-")
+    gate = 'os.environ.get("STRING_RECOGNIZERS_PERF")'
+    for path in sorted((ROOT / "tests").glob("*.py")):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines):
+            if "assert" in line and clock.search(line):
+                assert number and gate in lines[number - 1], f"{path.name}:{number + 1}"
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "`STRING_RECOGNIZERS_PERF`" in readme
+
+
+def test_readme_names_only_the_ci_platforms():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    development = readme.split("## Development", 1)[1].split("\n## ", 1)[0]
+    assert "on Linux and Windows" in development and "macos" not in development.lower()
 
 
 def test_readme_has_no_ai_wording_and_no_byline():

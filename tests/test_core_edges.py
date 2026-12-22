@@ -4,7 +4,7 @@ import struct
 
 from _fixtures import Image
 from _pe import pe_image, string_table_block
-from string_recognizers.core import pe, scanner, stackstring
+from string_recognizers.core import pe, prefixed, scanner, stackstring
 from string_recognizers.core.delphi import build_fpc_string, build_short_string, build_unicode_string
 from string_recognizers.core.reader import MAX_ADDRESS, FlatMemory
 from string_recognizers.core.scanner import ScanConfig, recognize_pointer, scan
@@ -56,7 +56,8 @@ def test_chain_cap(monkeypatch):
     data = b"\x00" + b"\x04abcd" * 10
     monkeypatch.setattr(scanner, "_MAX_CHAIN", 4)
     found = scanner.scan(data, config=ScanConfig(prefixed_chains=True, **ONLY)).results
-    assert [r.start for r in found][:4] == [1, 6, 11, 16] and len(found) == 8  # two chains of four
+    # The cap splits the chain, but every entry is still reported (the walk goes on where the cap stopped it).
+    assert [r.start for r in found] == [1 + 5 * n for n in range(10)]
 
 
 def test_std_layout_candidates_that_are_not_text():
@@ -438,3 +439,211 @@ def test_long_valid_counted_texts_are_still_read_whole_after_their_probe():
     assert [r.value for r in outcome.results] == [text] and not outcome.truncated
     assert len(raw) in memory.asked and scanner._PROBE_BYTES in memory.asked
     assert scan(data, base=base, config=ScanConfig(delphi=False)) == outcome
+
+
+# --------------------------------------------------------------------------- rejected-text budgets (A1, A2)
+
+
+def _tiny_rejected_budget(monkeypatch):
+    monkeypatch.setattr(scanner, "MAX_SCAN_REJECTED_BYTES", 1 << 20)
+    monkeypatch.setattr(scanner, "_REJECTED_FACTOR", 1)
+
+
+def test_chain_pass_charges_text_its_parser_rejects(monkeypatch):
+    # Every 84 bytes a 16-bit count of 0x7FFF units precedes 40 printable UTF-16 units and a NUL: each run starts
+    # a 64 KiB entry whose first bytes are clean but which holds that NUL, so the parser decodes it whole and
+    # raises.  That work counts against the pass's rejected-text budget.
+    block = b"\xff\x7f" + "A".encode("utf-16-le") * 40 + b"\x00\x00"
+    data = block * 1024
+    _tiny_rejected_budget(monkeypatch)
+    outcome = scan(data, config=ScanConfig(prefixed_chains=True, **ONLY))
+    assert outcome.results == () and outcome.work_limited and outcome.truncated
+    assert not outcome.capped and not outcome.follow_limited
+
+
+def test_chain_texts_with_a_nul_in_their_first_bytes_are_not_decoded_whole(monkeypatch):
+    block = b"\xff\x7f" + "A".encode("utf-16-le") * 8 + b"\x00\x00" + bytes(64)
+    data = block * 1024
+    calls = []
+    real = scanner.prefixed._read
+
+    def counted(reader, pos, *args):
+        calls.append(pos)
+        return real(reader, pos, *args)
+
+    monkeypatch.setattr(scanner.prefixed, "_read", counted)
+    _tiny_rejected_budget(monkeypatch)
+    outcome = scan(data, config=ScanConfig(prefixed_chains=True, **ONLY))
+    assert outcome.results == () and not outcome.truncated
+    # No 64 KiB entry that fits the data was read (the last ones end past it and are rejected by their length).
+    assert not [pos for pos in calls if pos % len(block) == 0 and pos + 2 + 0xFFFE <= len(data)]
+
+
+def _msvc_heap_objects(base, text, count):
+    """``count`` MSVC std::string objects (64-bit) after the NUL-terminated heap ``text`` they all point at."""
+    heap = text + b"\x00"
+    heap += bytes(-len(heap) % 8)
+    obj = struct.pack("<QQQQ", base, 0, len(text), len(text))
+    return heap + obj * count
+
+
+class _AskedMemory(FlatMemory):
+    def __init__(self, data, base):
+        super().__init__(data, base)
+        self.asked = []
+
+    def read(self, address, length):
+        self.asked.append(length)
+        return super().read(address, length)
+
+
+def test_std_pass_stops_at_its_budget_for_rejected_heap_text(monkeypatch):
+    # Many objects point at one 64 KiB buffer that is NUL-terminated at their size and has clean first bytes but
+    # an embedded NUL: each is read and decoded whole and rejected, which used to cost no budget at all.
+    base = 0x10000
+    text = b"A" * 100 + b"\x00" + b"B" * (0xFF00 - 101)
+    data = _msvc_heap_objects(base, text, 64)
+    _tiny_rejected_budget(monkeypatch)
+    outcome = scan(data, base=base, config=ScanConfig(std_strings=True, **ONLY))
+    assert outcome.results == () and outcome.work_limited and outcome.truncated
+    assert not outcome.follow_limited
+
+
+def test_std_heap_texts_rejected_by_their_first_bytes_or_terminator_are_not_read_whole(monkeypatch):
+    base = 0x10000
+    _tiny_rejected_budget(monkeypatch)
+    for text in (b"A" * 10 + b"\x00" + b"B" * 0xFEF5, b"\xff" + b"A" * 0xFEFF):  # a NUL, invalid UTF-8
+        data = _msvc_heap_objects(base, text, 64)
+        memory = _AskedMemory(data, base)
+        outcome = scan(data, base=base, memory=memory, config=ScanConfig(std_strings=True, **ONLY))
+        assert outcome.results == () and not outcome.truncated
+        assert len(text) + 1 not in memory.asked
+    unterminated = b"A" * 0xFF00
+    data = _msvc_heap_objects(base, unterminated, 64)
+    data = data[:len(unterminated)] + b"Z" + data[len(unterminated) + 1:]  # the terminator is overwritten
+    memory = _AskedMemory(data, base)
+    outcome = scan(data, base=base, memory=memory, config=ScanConfig(std_strings=True, **ONLY))
+    assert outcome.results == () and not outcome.truncated and len(unterminated) + 1 not in memory.asked
+
+
+def test_long_heap_std_strings_are_still_found_with_the_probe():
+    base = 0x10000
+    text = b"The quick brown fox jumps over the lazy dog. " * 4
+    data = _msvc_heap_objects(base, text, 1)
+    memory = _AskedMemory(data, base)
+    outcome = scan(data, base=base, memory=memory, config=ScanConfig(std_strings=True, **ONLY))
+    assert [r.value for r in outcome.results] == [text.decode()] and not outcome.truncated
+    assert len(text) + 1 in memory.asked and scanner._PROBE_BYTES in memory.asked
+
+
+def test_delphi_heap_pass_stops_at_its_budget_for_rejected_text(monkeypatch):
+    # Every 112 bytes a heap AnsiString header (cp1252, elemSize 1) whose length ends on the zero high byte of
+    # the elemSize of a header 585 blocks on: each text is terminated, its first bytes are clean, but it holds
+    # the NUL bytes of the next header, so it is copied whole and rejected.
+    length = 112 * 585 - 9
+    block = struct.pack("<HHiI", 1252, 1, 1, length) + b"A" * 100
+    data = block * 700
+    assert data[12 + length] == 0
+    _tiny_rejected_budget(monkeypatch)
+    outcome = scan(data, config=ScanConfig(delphi_heap=True, **ONLY))
+    assert outcome.results == () and outcome.work_limited and outcome.truncated
+
+
+def test_delphi_heap_texts_with_a_nul_in_their_first_bytes_are_not_read(monkeypatch):
+    calls = []
+    real = scanner._delphi_at
+
+    def counted(reader, chars, *args):
+        calls.append(chars)
+        return real(reader, chars, *args)
+
+    monkeypatch.setattr(scanner, "_delphi_at", counted)
+    length = 112 * 585 - 9
+    block = struct.pack("<HHiI", 1252, 1, 1, length) + b"A" * 10 + b"\x00" + b"A" * 89
+    _tiny_rejected_budget(monkeypatch)
+    data = block * 700
+    outcome = scan(data, config=ScanConfig(delphi_heap=True, **ONLY))
+    assert outcome.results == () and not outcome.truncated
+    # No header whose text fits the data was read (the last ones end past it and are rejected by their length).
+    assert not [chars for chars in calls if chars % len(block) == 12 and chars + length + 1 <= len(data)]
+
+
+# --------------------------------------------------------------------------- chains (A5, A6)
+
+
+def _chain(texts, width):
+    encoding, units = ("utf-8", "bytes") if width == 1 else ("utf-16-le", "code_units")
+    return b"".join(prefixed.build_prefixed(text, width, encoding=encoding, length_units=units) for text in texts)
+
+
+def test_chain_whose_first_length_is_printable_keeps_its_first_entry():
+    first = "A string of exactly forty characters...."
+    assert len(first) == 0x28  # "(" as a length byte, and "(" as a UTF-16 code unit
+    for width in (1, 2):
+        data = b"\x00" * width + _chain([first, "Beta", "Gamma"], width) + b"\x00" * 8
+        found = scan(data, config=ScanConfig(prefixed_chains=True, **ONLY)).results
+        assert [r.value for r in found] == [first, "Beta", "Gamma"], width
+        assert found[0].start == width and all(r.detail("source") == "chain" for r in found)
+
+
+def test_chain_entries_after_the_cap_inside_a_merged_run_are_kept(monkeypatch):
+    # Entries 5 to 7 have printable lengths (0x20), so one printable run spans entry 4's text and all of them;
+    # that run starts inside the first, capped chain and starts no chain of its own.
+    texts = ["Alpha", "Bravo", "Charl", "Delta"] + [f"entry number {n} of the long chain" for n in (5, 6, 7)]
+    assert all(len(text) == 0x20 for text in texts[4:])
+    monkeypatch.setattr(scanner, "_MAX_CHAIN", 4)
+    data = b"\x00" + _chain(texts, 1) + b"\x00" * 8
+    found = scan(data, config=ScanConfig(prefixed_chains=True, **ONLY)).results
+    assert [r.value for r in found] == texts
+    exact = b"\x00" + _chain(texts[:4], 1) + b"\x01\x02" + b"\x00" * 8  # exactly the cap, then no entry
+    assert [r.value for r in scan(exact, config=ScanConfig(prefixed_chains=True, **ONLY)).results] == texts[:4]
+
+
+# --------------------------------------------------------------------------- caps that leave data out (A3, A4)
+
+
+def test_string_tables_report_blocks_the_caps_left_unread(monkeypatch):
+    image = pe_image([(6, n, 0x0409, string_table_block([f"string {n}"]), 0) for n in range(1, 6)])
+    mem = FlatMemory(bytes(image), BASE)
+    complete = pe.string_tables(mem, BASE)
+    assert [s.value for s in complete.results] == [f"string {n}" for n in range(1, 6)]
+    assert complete.skipped == 0 and not complete.walk_limited and not complete.truncated
+    size = pe.read_resources(mem, BASE)[0].size
+    monkeypatch.setattr(pe, "_MAX_STRING_TABLE_BYTES", 2 * size)
+    capped = pe.string_tables(mem, BASE)
+    assert [s.value for s in capped.results] == ["string 1", "string 2"]
+    assert capped.skipped == 3 and capped.truncated
+    assert pe.string_table_strings(mem, BASE) == list(capped.results)  # the list API is unchanged
+    monkeypatch.setattr(pe, "_MAX_STRING_TABLE_BYTES", 16 << 20)
+    monkeypatch.setattr(pe, "MAX_RESOURCE_BYTES", size - 1)  # every block is now above the per-resource cap
+    oversized = pe.string_tables(mem, BASE)
+    assert oversized.results == () and oversized.skipped == 5 and oversized.truncated
+    monkeypatch.setattr(pe, "MAX_RESOURCE_BYTES", 1 << 20)
+    monkeypatch.setattr(pe, "MAX_RESOURCES", 3)
+    walked = pe.string_tables(mem, BASE)
+    assert len(walked.results) == 3 and walked.walk_limited and walked.skipped == 0 and walked.truncated
+    given = pe.string_tables(mem, BASE, resources=pe.read_resources(mem, BASE))
+    assert not given.walk_limited  # the caller's list: the walk is not this call's
+
+
+def _overwrites(count):
+    """``count`` successive four-letter strings written over one stack buffer."""
+    words = [bytes((0x41 + n % 26, 0x42 + n % 25, 0x43 + n % 24, 0x44 + n % 23)) for n in range(count)]
+    return [StackWrite(0x10, word, 0x1000 + n) for n, word in enumerate(words)]
+
+
+def test_overwrites_past_the_version_caps_are_counted(monkeypatch):
+    writes = _overwrites(6)
+    _final, overwritten = stackstring.assemble_stack_history(writes)
+    assert len(overwritten) == 5 and overwritten.unrecorded == 0
+    monkeypatch.setattr(stackstring, "MAX_SNAPSHOTS", 2)
+    _final, overwritten = stackstring.assemble_stack_history(writes)
+    assert len(overwritten) == 2 and overwritten.unrecorded == 3
+    strings = stackstring.recover_stack_strings(writes)
+    assert strings.unrecorded == 3 and isinstance(strings, tuple)
+    auto, _decodings = stackstring.recover_stack_strings_auto(writes)
+    assert auto.unrecorded == 3
+    monkeypatch.setattr(stackstring, "MAX_SNAPSHOTS", 1024)
+    monkeypatch.setattr(stackstring, "_MAX_SNAPSHOT_BUILD_BYTES", 8)  # two 4-byte versions
+    assert stackstring.assemble_stack_history(writes)[1].unrecorded == 3
+    assert stackstring.recover_stack_strings(_overwrites(1)).unrecorded == 0

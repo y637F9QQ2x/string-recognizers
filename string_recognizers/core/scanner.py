@@ -108,13 +108,14 @@ MAX_SCAN_FOLLOWED_BYTES = 16 << 20
 _FOLLOWED_FACTOR = 4
 #: Cancellation is also polled at the first read behind a pointer and then after every this many bytes read.
 _CANCEL_BYTES = 1 << 20
-#: Bytes of text the BSTR pass, the length-prefixed chain pass and the ``UNICODE_STRING`` / ``ANSI_STRING`` pass
-#: may each read and decode in full for candidates they do not keep, or :data:`_REJECTED_FACTOR` times the input
-#: if that is more; the pass then stops and the scan reports itself ``work_limited`` (and truncated).  Every
-#: candidate can be read over up to ``max_string_bytes``, so without a budget crafted data (a large length before
-#: every short text run) costs that much per few bytes of input: hours per 4 MiB window.  Text whose first
-#: :data:`_PROBE_BYTES` bytes already hold a NUL or are not valid in its encoding is rejected from those bytes
-#: alone and does not count.
+#: Bytes of text the BSTR pass, the length-prefixed chain pass, the ``UNICODE_STRING`` / ``ANSI_STRING`` pass, the
+#: ``std::string`` pass and the Delphi heap-string pass may each read and decode in full for candidates they do not
+#: keep, or :data:`_REJECTED_FACTOR` times the input if that is more; the pass then stops and the scan reports
+#: itself ``work_limited`` (and truncated).  Every candidate can be read over up to ``max_string_bytes``, so
+#: without a budget crafted data (a large length before every short text run) costs that much per few bytes of
+#: input: hours per 4 MiB window.  Text whose first :data:`_PROBE_BYTES` bytes already hold a NUL or are not valid
+#: in its encoding (or, for ``std::string`` and Delphi heap strings, that is not NUL-terminated) is rejected from
+#: those bytes alone and does not count.
 MAX_SCAN_REJECTED_BYTES = 256 << 20
 #: The rejected-text budget is raised to this many times the input when that is more.
 _REJECTED_FACTOR = 64
@@ -407,9 +408,10 @@ class ScanOutcome:
     ``follow_limited``: the reads behind pointers reached their budget
     (:data:`MAX_SCAN_FOLLOWED_BYTES`), so later pointers were not followed
     (the passes over the data itself still ran).  ``work_limited``: the
-    BSTR, length-prefixed chain or ``UNICODE_STRING`` / ``ANSI_STRING``
-    pass decoded its budget of text for candidates it did not keep
-    (:data:`MAX_SCAN_REJECTED_BYTES`) and stopped.
+    BSTR, length-prefixed chain, ``UNICODE_STRING`` / ``ANSI_STRING``,
+    ``std::string`` or Delphi heap-string pass decoded its budget of text
+    for candidates it did not keep (:data:`MAX_SCAN_REJECTED_BYTES`) and
+    stopped.
     """
 
     results: Tuple[RecognizedString, ...]
@@ -532,17 +534,47 @@ def _heap_header_pattern(byteorder: str) -> "re.Pattern[bytes]":
     return re.compile(b"(?=(?:" + b"|".join(re.escape(h) for h in headers) + b"))")
 
 
+def _heap_text_bytes(data: bytes, chars: int, length: int, unit: int, limit: int) -> int:
+    """Bytes of text a Delphi / Free Pascal reader copies (and may decode) for ``length`` ``unit``-byte characters
+    at ``chars``: 0 when it rejects the length, or the missing terminator, before it reads any text."""
+    nbytes = length * unit
+    end = chars + nbytes
+    if length <= 0 or nbytes > limit or end + unit > len(data) or data[end:end + unit] != b"\x00" * unit:
+        return 0
+    return nbytes
+
+
 def _scan_delphi_heap(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
-                      out: List[RecognizedString]) -> None:
+                      out: List[RecognizedString], budget: _Budget) -> None:
     fpc = config.fpc and config.ptrsize == 8
-    headers = _windowed(_heap_header_pattern(config.byteorder), reader.data, 4)  # every header is 4 bytes
+    data = reader.data
+    order = config.byteorder
+    limit = config.max_string_bytes
+    unicode_header = delphi.UNICODE_CODEPAGE.to_bytes(2, order) + (2).to_bytes(2, order)
+    headers = _windowed(_heap_header_pattern(order), data, 4)  # every header is 4 bytes
     for count, match in enumerate(headers, 1):
         if count % _CANCEL_EVERY == 0 and cancel():
             raise _Cancelled
         header = match.start()
-        candidates = [_delphi_at(reader, header + delphi.HEADER_SIZE, base, config, False)]
+        chars = header + delphi.HEADER_SIZE
+        unit = 2 if data[header:header + 4] == unicode_header else 1
+        length = int.from_bytes(data[header + 8:header + 12], order, signed=True)  # what the readers check
+        cost = _heap_text_bytes(data, chars, length, unit, limit)
+        candidates: List[Optional[RecognizedString]] = []
+        # A text whose first bytes already hold a NUL (or, as UTF-16, are not valid) is rejected whole all the
+        # same: it is not read.
+        if cost > _PROBE_BYTES and _head_rejected(data[chars:chars + _PROBE_BYTES],
+                                                  delphi._utf16(order) if unit == 2 else "latin-1"):
+            cost = 0
+        else:
+            candidates.append(_delphi_at(reader, chars, base, config, False))
         if fpc:
-            candidates.append(_fpc_at(reader, header + delphi.FPC64_HEADER_SIZE, base, config, False))
+            fpc_chars = header + delphi.FPC64_HEADER_SIZE
+            fpc_length = int.from_bytes(data[header + 16:header + 24], order, signed=True)
+            cost += _heap_text_bytes(data, fpc_chars, fpc_length, unit, limit)  # the 24-byte header
+            cost += _heap_text_bytes(data, fpc_chars, fpc_length, 1, limit)  # the legacy 16-byte header
+            candidates.append(_fpc_at(reader, fpc_chars, base, config, False))
+        kept = False
         for found in candidates:
             if found is None or found.start != base + header:
                 continue
@@ -551,7 +583,10 @@ def _scan_delphi_heap(reader: ByteReader, base: int, config: ScanConfig, cancel:
                 continue
             if config.plausible(found.value):
                 out.append(found)
+                kept = True
                 break
+        if not kept and cost:
+            budget.spend(cost)  # text read (and perhaps decoded) in full for no result
 
 
 def _uint_at(memory: Memory, address: int, width: int, byteorder: str = "little") -> Optional[int]:
@@ -766,6 +801,27 @@ class _HeadChecked:
         return raw
 
 
+class _HeapTextChecked(_HeadChecked):
+    """The memory the ``std::string`` pass reads heap text through: a read longer than :data:`_PROBE_BYTES` (a
+    text and its ``unit``-byte NUL terminator) first checks the terminator, then the first bytes (see
+    :class:`_HeadChecked`), and raises :class:`ParseError` without reading the rest when either rejects the
+    text.  Shorter reads (``_Rep`` headers, short texts) pass through and do not count in ``decoded``."""
+
+    __slots__ = ("unit",)
+
+    def __init__(self, memory: Memory, encoding: str, unit: int) -> None:
+        super().__init__(memory, encoding)
+        self.unit = unit
+
+    def read(self, address: int, length: int) -> bytes:
+        if length <= _PROBE_BYTES:
+            return self.memory.read(address, length)
+        tail = self.memory.read(address + length - self.unit, self.unit)
+        if not isinstance(tail, (bytes, bytearray, memoryview)) or bytes(tail) != b"\x00" * self.unit:
+            raise ParseError("the text is not NUL-terminated at its size")
+        return super().read(address, length)
+
+
 def _counted_at(kind: str, encoding: str, reader: ByteReader, offset: int, base: int, config: ScanConfig,
                 memory: Memory, fields: Tuple[int, int, int], limit: int, strict: bool,
                 verdicts: _Verdicts) -> Tuple[Optional[RecognizedString], bool, int]:
@@ -947,6 +1003,44 @@ def _scan_short(reader: ByteReader, base: int, config: ScanConfig, cancel: Calla
             out.append(result)
 
 
+def _chain_text_bytes(data: bytes, pos: int, width: int, limit: int) -> int:
+    """Bytes of text :func:`prefixed._read` reads and decodes in full for the chain entry whose ``width``-byte
+    prefix (a byte count for width 1, a UTF-16 code-unit count for width 2) is at ``pos``: 0 when it rejects the
+    prefix or the length before it reads any text."""
+    if pos < 0 or pos + width > len(data):
+        return 0
+    nbytes = width * int.from_bytes(data[pos:pos + width], "little")
+    if nbytes > limit or pos + width + nbytes > len(data):
+        return 0
+    return nbytes
+
+
+def _walk_chain(reader: ByteReader, pos: int, width: int, encoding: str, units: str, base: int,
+                config: ScanConfig, budget: _Budget) -> Tuple[List[RecognizedString], int, int]:
+    """The plausible entries (at most :data:`_MAX_CHAIN`) of the chain whose first prefix is at ``pos``, the
+    offset where it ends and the bytes of text it judged.  Text decoded in full only to be rejected (an embedded
+    NUL past the first :data:`_PROBE_BYTES`, invalid data) is charged to ``budget``."""
+    data = reader.data
+    chain: List[RecognizedString] = []
+    judged = 0
+    while len(chain) < _MAX_CHAIN:
+        nbytes = _chain_text_bytes(data, pos, width, config.max_string_bytes)
+        if nbytes > _PROBE_BYTES and _head_rejected(data[pos + width:pos + width + _PROBE_BYTES], encoding):
+            break  # the whole text would be rejected all the same
+        try:
+            entry = prefixed._read(reader, pos, width, encoding, "little", units, base, 1, config.max_string_bytes,
+                                   False, False)
+        except ParseError:
+            budget.spend(nbytes)
+            break
+        judged += entry.data_length
+        if not config.plausible(entry.value, 1):
+            break
+        chain.append(entry)
+        pos = entry.end - base
+    return chain, pos, judged
+
+
 def _scan_chains(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
                  out: List[RecognizedString], budget: _Budget) -> None:
     need = max(config.min_length, 1)
@@ -958,41 +1052,42 @@ def _scan_chains(reader: ByteReader, base: int, config: ScanConfig, cancel: Call
         for count, (match_start, _end) in enumerate(_runs(pattern, unit_run, reader.data, width, need), 1):
             if count % _CANCEL_EVERY == 0 and cancel():
                 raise _Cancelled
-            pos = match_start - width
-            if pos < covered:
-                continue
-            chain: List[RecognizedString] = []
-            start = pos
-            judged = 0  # bytes of text this chain judged
-            while len(chain) < _MAX_CHAIN:
-                try:
-                    entry = prefixed._read(reader, pos, width, encoding, "little", units, base, 1,
-                                           config.max_string_bytes, False, False)
-                except ParseError:
-                    break
-                judged += entry.data_length
-                if not config.plausible(entry.value, 1):
-                    break
-                chain.append(entry)
-                pos = entry.end - base
-            if len(chain) >= MIN_CHAIN and any(len(entry.value) >= need for entry in chain) and not \
-                    _TEXT_RUN.fullmatch(reader.data, start, pos):
+            # The first length prefix usually precedes the run; a printable one (a length or code-unit count of
+            # 0x20 to 0x7E) is the first unit of the run itself.
+            for start in (match_start - width, match_start):
+                if start < covered:
+                    continue
+                chain, pos, judged = _walk_chain(reader, start, width, encoding, units, base, config, budget)
+                if not (len(chain) >= MIN_CHAIN and any(len(entry.value) >= need for entry in chain)) or \
+                        _TEXT_RUN.fullmatch(reader.data, start, pos):
+                    budget.spend(judged)
+                    continue
                 out += [_with_details(entry, ("source", "chain")) for entry in chain]
                 covered = pos
-            else:
-                budget.spend(judged)
+                while len(chain) == _MAX_CHAIN:  # the chain goes on: continue it where the cap stopped it
+                    chain, pos, judged = _walk_chain(reader, pos, width, encoding, units, base, config, budget)
+                    if not chain:
+                        budget.spend(judged)
+                        break
+                    out += [_with_details(entry, ("source", "chain")) for entry in chain]
+                    covered = pos
+                break
 
 
 def _scan_std(reader: ByteReader, base: int, config: ScanConfig, memory: _MeteredMemory,
-              cancel: Callable[[], bool], out: List[RecognizedString]) -> None:
+              cancel: Callable[[], bool], out: List[RecognizedString], budget: _Budget) -> None:
     p = config.ptrsize
     layouts = stdstring.expand_compiler(config.std_compiler)
-    options = [stdstring._Options(base, memory, "utf-8", max(config.min_length, 1), config.max_string_bytes, False,
-                                  size, config.byteorder) for size in config.std_char_sizes]
+    checked = [_HeapTextChecked(memory, stdstring.char_encoding(size, config.byteorder, "utf-8"), size)
+               for size in config.std_char_sizes]
+    options = [stdstring._Options(base, check, "utf-8", max(config.min_length, 1), config.max_string_bytes, False,
+                                  size, config.byteorder) for size, check in zip(config.std_char_sizes, checked)]
     for count, offset in enumerate(range((-base) % p, reader.size - p + 1, p)):
         if count % _CANCEL_EVERY == 0 and count and cancel():
             raise _Cancelled
         mark = memory.judged
+        for check in checked:
+            check.decoded = 0
         judged = found = False
         for opts in options:
             for layout in layouts:
@@ -1009,6 +1104,9 @@ def _scan_std(reader: ByteReader, base: int, config: ScanConfig, memory: _Metere
                 break
         if not judged:
             memory.refund(mark)  # no text at this position was judged: what it read does not count
+            rejected = sum(check.decoded for check in checked)
+            if rejected:
+                budget.spend(rejected)  # but heap text it read in full only to reject it counts against this budget
 
 
 def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None, memory: Optional[Memory] = None,
@@ -1029,10 +1127,11 @@ def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None,
     :data:`MAX_SCAN_FOLLOWED_BYTES` (or four times ``data``, if that is
     more) behind pointers for text it judges follows no more pointers and is
     ``follow_limited``; the passes over the data itself still run.  A BSTR,
-    chain or ``UNICODE_STRING`` / ``ANSI_STRING`` pass that reads and
-    decodes more than :data:`MAX_SCAN_REJECTED_BYTES` (or 64 times
-    ``data``, if that is more) of text for candidates it does not keep
-    stops there, and the scan is ``work_limited``.  Any of these makes it
+    chain, ``UNICODE_STRING`` / ``ANSI_STRING``, ``std::string`` or Delphi
+    heap-string pass that reads and decodes more than
+    :data:`MAX_SCAN_REJECTED_BYTES` (or 64 times ``data``, if that is more)
+    of text for candidates it does not keep stops there, and the scan is
+    ``work_limited``.  Any of these makes it
     ``truncated``.  With ``raw`` the results are every candidate collected,
     before overlaps are resolved and ``max_results`` applies (for a caller
     that resolves the candidates of several scans together).
@@ -1065,7 +1164,7 @@ def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None,
         if config.delphi:
             _scan_delphi(reader, base, config, cancel, found)
         if config.delphi_heap:
-            _scan_delphi_heap(reader, base, config, cancel, found)
+            budgeted(lambda budget: _scan_delphi_heap(reader, base, config, cancel, found, budget))
         if config.delphi_rtti:
             _follow(source, lambda: _scan_rtti(reader, base, config, source, cancel, found))
         if config.windows_structs:
@@ -1074,7 +1173,8 @@ def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None,
         if config.bstr:
             budgeted(lambda budget: _scan_bstr(reader, base, config, cancel, found, budget))
         if config.std_strings:
-            _follow(source, lambda: _scan_std(reader, base, config, source, cancel, found))
+            budgeted(lambda budget: _follow(source, lambda: _scan_std(reader, base, config, source, cancel, found,
+                                                                      budget)))
         if config.short_strings:
             _scan_short(reader, base, config, cancel, found)
         if config.prefixed_chains:

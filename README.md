@@ -133,11 +133,12 @@ other searches (Delphi literals, `BSTR`s, `ShortString`s, chains), and the
 report adds a `Pointers` line, separate from the `Results` line of the result
 limit. `UNICODE_STRING` / `ANSI_STRING` structures that share a buffer have it
 read and checked once (as UTF-16 text and, if that fails, as ANSI text). The
-`UNICODE_STRING` / `ANSI_STRING`, `BSTR` and chain searches each also have a
-budget of 256 MiB per window (or 64 times the window size, if that is more)
-for text they read and decode in full but do not keep. A `UNICODE_STRING`,
-`ANSI_STRING` or `BSTR` text whose first 64 bytes already hold a NUL character
-or are not valid in its encoding is rejected from those bytes alone and does
+`UNICODE_STRING` / `ANSI_STRING`, `BSTR`, chain, `std::string` and Delphi
+heap-string searches each also have a budget of 256 MiB per window (or 64 times
+the window size, if that is more) for text they read and decode in full but do
+not keep. A text whose first 64 bytes already hold a NUL character or are not
+valid in its encoding (and a `std::string` or Delphi heap-string text that is
+not NUL-terminated at its length) is rejected from those bytes alone and does
 not count. A search that reaches the budget stops in that window while the
 other searches still run, and the report adds a `Work` line. The report says
 when a limit was reached.
@@ -489,8 +490,8 @@ compares that stand-in with the installed Python API sources (function
 signatures, attributes, enum values); it was run against Binary Ninja 6.0.
 The automated tests do not drive a running Binary Ninja.
 
-Run the tests the way CI does (CPython 3.10 to 3.13 on Linux, Windows and
-macOS); the last command fails when the line and branch coverage of
+Run the tests the way CI does (CPython 3.10 to 3.13 on Linux and Windows);
+the last command fails when the line and branch coverage of
 `string_recognizers/core` drops below 90%:
 
 ```
@@ -502,6 +503,7 @@ python -m coverage report
 | Environment variable | Effect |
 | --- | --- |
 | `BN_PYTHON_API` | Directory that contains the `binaryninja` Python package of the installation `tests/test_fake_api_conformance.py` compares the stand-in with (default: the usual installation folders; the test is skipped when none is found, as on CI). |
+| `STRING_RECOGNIZERS_PERF` | Set to any non-empty value to also check the wall-clock budgets of the bounded-work tests (30 seconds each). They are off by default because shared CI runners are much slower; the tests still do their work and check the work caps either way. |
 
 ## License
 

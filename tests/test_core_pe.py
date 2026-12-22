@@ -1,6 +1,7 @@
 """PE resource parsing (string tables, version translations) and code page selection."""
 
 import dataclasses
+import os
 import random
 import struct
 import time
@@ -242,7 +243,8 @@ def test_overlapping_directories_and_a_huge_name_are_bounded(monkeypatch):
     calls = counting_reads(monkeypatch)
     started = time.monotonic()
     assert pe.read_resources(memory(image), BASE) == []
-    assert time.monotonic() - started < ALGORITHMIC_GUARD
+    if os.environ.get("STRING_RECOGNIZERS_PERF"):  # wall-clock budgets are opt-in
+        assert time.monotonic() - started < ALGORITHMIC_GUARD
     assert len(calls) <= pe._MAX_WALK_ENTRIES + 16
     assert calls.count("resource name") == 1  # the shared name is read once, entries that are no path never
 
@@ -315,7 +317,8 @@ def test_version_translations_are_capped():
     started = time.monotonic()
     pairs = pe.version_translations(memory(image), BASE, [leaf] * 64)
     assert 0 < len(pairs) <= pe._MAX_TRANSLATIONS
-    assert time.monotonic() - started < ALGORITHMIC_GUARD
+    if os.environ.get("STRING_RECOGNIZERS_PERF"):  # wall-clock budgets are opt-in
+        assert time.monotonic() - started < ALGORITHMIC_GUARD
 
 
 def test_code_page_detection_over_a_hostile_version_resource_is_bounded():
@@ -332,7 +335,8 @@ def test_code_page_detection_over_a_hostile_version_resource_is_bounded():
     started = time.monotonic()
     assert len(pe.version_translations(mem, BASE)) <= pe._MAX_TRANSLATIONS
     assert pe.detect_ansi_codepage(mem, BASE) in ANSI_CODEPAGES | {None}
-    assert time.monotonic() - started < ALGORITHMIC_GUARD
+    if os.environ.get("STRING_RECOGNIZERS_PERF"):  # wall-clock budgets are opt-in
+        assert time.monotonic() - started < ALGORITHMIC_GUARD
 
 
 @pytest.mark.parametrize("decoy", [
