@@ -639,6 +639,7 @@ class ScanTask(bn.BackgroundTaskThread):
             _notify("The scan was cancelled; nothing was annotated or stored.")
             return
         results = list(outcome.results)
+        found = len(results)
         is_pe = adapter.is_pe(self.bv)
         kinds = [kind for kind in options.kinds() if is_pe or kind != "PE string tables"]
         tables_note = ""
@@ -648,9 +649,11 @@ class ScanTask(bn.BackgroundTaskThread):
             if tables_note:
                 adapter.log("warn", f"string tables: {tables_note}")
             results = resolve_overlaps(results + list(tables.results))
+            found = len(results) + max(0, outcome.found_count - len(outcome.results))
             if len(results) > config.max_results:
                 results = results[:config.max_results]
                 outcome.capped = True
+                outcome.cap_reason = outcome.cap_reason or "results"
         self.results = tuple(results)
         newer = adapter.stored_state_is_newer(self.bv)
         if not self.annotate:
@@ -679,7 +682,7 @@ class ScanTask(bn.BackgroundTaskThread):
             ("Annotated", annotated),
         )
         if outcome.capped:
-            info += (("Results", f"capped at {config.max_results}; later strings were dropped"),)
+            info += (("Results", adapter.cap_text(outcome, config.max_results, found)),)
         if outcome.follow_limited:
             info += (("Pointers", "not all followed: some windows reached the budget for reads behind pointers, so "
                                   "strings found only through pointers there (UNICODE_STRING / ANSI_STRING, "
@@ -867,12 +870,18 @@ class AllStackStringsTask(bn.BackgroundTaskThread):
             if strings:
                 self.found.append((func, strings))
         cancelled = bool(self.cancelled)
+        cancelled_annotating = False
         total = sum(len(strings) for _func, strings in self.found)
         if cancelled:
             annotated = "nothing (cancelled)"
         elif options.add_comments:
-            changed = adapter.apply_stack_strings_many(self.bv, self.found)
-            annotated = f"{changed} comments changed (one undo step)"
+            applied = adapter.annotate_stack_strings(self.bv, self.found, progress=self._annotating,
+                                                     cancelled=lambda: bool(self.cancelled))
+            annotated = f"{applied.changed} comments changed (one undo step)"
+            if applied.cancelled:
+                cancelled_annotating = True
+                annotated = (f"{applied.changed} comments changed in {applied.functions} of {len(self.found)} "
+                             "functions (one undo step); partially annotated (cancelled)")
         else:
             annotated = "nothing (addComments is off)"
         adapter.log("info", f"stack strings: {total} in {len(self.found)} of {examined} functions examined; "
@@ -883,6 +892,9 @@ class AllStackStringsTask(bn.BackgroundTaskThread):
         if cancelled:
             _notify(f"Stack-string recovery was cancelled after {examined} of {len(functions)} functions; "
                     "nothing was annotated.")
+        elif cancelled_annotating:
+            adapter.log("warn", f"stack strings: annotation cancelled; {annotated}")
+            _notify(f"Annotating the stack strings was cancelled: {annotated}.")
         if options.show_report:
             title = f"{MENU}: stack strings of {_view_name(self.bv)}"
             context = [f"Functions examined: {examined} of {len(functions)}" + (" (cancelled)" if cancelled else ""),
@@ -901,7 +913,10 @@ class AllStackStringsTask(bn.BackgroundTaskThread):
                 text += "\n## Skipped functions\n\n" + "\n".join(f"- {md_escape(line)}" for line in self.skipped[:200])
                 text += "\n" if len(self.skipped) <= 200 else f"\n- ... and {len(self.skipped) - 200} more\n"
             adapter.show_report(self.bv, title, text, text)
-        self.completed = not cancelled
+        self.completed = not (cancelled or cancelled_annotating)
+
+    def _annotating(self, done: int, total: int) -> None:
+        self.progress = f"{MENU}: annotating stack strings ({done}/{total} functions)"
 
 
 # --------------------------------------------------------------------------- commands

@@ -59,7 +59,7 @@ import struct
 from bisect import bisect_left
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from . import bstr, delphi, prefixed, stdstring, winstructs
 from .encodings import CODEPAGES, code_unit_size, normalize_encoding
@@ -143,7 +143,15 @@ MAX_HEAP_REFCOUNT = 1 << 20
 MIN_CHAIN = 3
 _MAX_CHAIN = 4096
 _TEXT_RUN = re.compile(rb"[\x09\x0a\x0d\x20-\x7e]*")  # a chain spanning only this is plain text, not a chain
+# The same for 16-bit chains: UTF-16 text whose characters (a space is 0x0020) are read as code-unit counts.
+_TEXT_RUN16 = re.compile(rb"(?:[\x09\x0a\x0d\x20-\x7e]\x00)*")
+_TEXT_RUNS = MappingProxyType({1: _TEXT_RUN, 2: _TEXT_RUN16})
+# A blind ShortString made only of these letters inside code is a run of x86-64 push instructions and REX
+# prefixes (``UVWATAUA`` = push rbp, rsi, rdi, r12, r13), not a Delphi name.
+_PUSH_RUN = re.compile(rb"[APQRSTUVW]+")
 _MAX_RTTI_ENTRIES = 1024
+#: This interpreter stores integers little-endian (a memoryview cast then reads little-endian slots directly).
+_LITTLE_HOST = struct.pack("=H", 1) == b"\x01\x00"
 # Delphi VMT slot offsets (relative to the VMT pointer): self pointer, type info, field table, method table,
 # class name.  32-bit: Delphi 2009 and later, Delphi 2007 and earlier.  64-bit: the layout of current compilers
 # (vmtSelfPtr = -200, seen in Delphi 11/12 executables) and the 22-slot layout of the first 64-bit compilers.
@@ -690,7 +698,14 @@ def _scan_rtti(reader: ByteReader, base: int, config: ScanConfig, memory: Memory
     count = max(0, (reader.size - first) // p)
     if not count:
         return
-    values = struct.unpack_from(f"{endian}{count}{'Q' if p == 8 else 'I'}", reader.data, first)
+    code = "Q" if p == 8 else "I"
+    values: Sequence[int]
+    if endian == "<" and _LITTLE_HOST and struct.calcsize(code) == p:
+        # A view of the window, read one value at a time: unpacking it all would make one int object per slot
+        # (about 40 MiB for a 4 MiB 32-bit window).
+        values = memoryview(reader.data)[first:first + count * p].cast(code)
+    else:
+        values = struct.unpack_from(f"{endian}{count}{code}", reader.data, first)
     layouts = {-layout[0]: layout for layout in _VMT_LAYOUTS[p]}
     origin_base = base + first
     mask = (1 << (8 * p)) - 1
@@ -982,8 +997,12 @@ def _scan_bstr(reader: ByteReader, base: int, config: ScanConfig, cancel: Callab
 # --------------------------------------------------------------------------- ShortStrings and chains
 
 
+def _in_ranges(address: int, ranges: Tuple[Tuple[int, int], ...]) -> bool:
+    return any(lo <= address < hi for lo, hi in ranges)
+
+
 def _scan_short(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
-                out: List[RecognizedString]) -> None:
+                out: List[RecognizedString], code_ranges: Tuple[Tuple[int, int], ...] = ()) -> None:
     need = max(config.min_length, 1)
     pattern = re.compile(_IDENTIFIER_RUN % (need - 1))
     data = reader.data
@@ -995,6 +1014,9 @@ def _scan_short(reader: ByteReader, base: int, config: ScanConfig, cancel: Calla
         length = data[start - 1]
         if length < need or length > end - start or 0x20 <= length <= 0x7E:
             continue
+        if code_ranges and _PUSH_RUN.fullmatch(data, start, start + length) and \
+                _in_ranges(base + start - 1, code_ranges):
+            continue  # push / REX prologue bytes in code, not a name
         try:
             result = delphi._read_short(reader, start - 1, config.short_encoding, base, 1, False)
         except ParseError:  # pragma: no cover - ASCII identifiers always decode
@@ -1059,7 +1081,7 @@ def _scan_chains(reader: ByteReader, base: int, config: ScanConfig, cancel: Call
                     continue
                 chain, pos, judged = _walk_chain(reader, start, width, encoding, units, base, config, budget)
                 if not (len(chain) >= MIN_CHAIN and any(len(entry.value) >= need for entry in chain)) or \
-                        _TEXT_RUN.fullmatch(reader.data, start, pos):
+                        _TEXT_RUNS[width].fullmatch(reader.data, start, pos):
                     budget.spend(judged)
                     continue
                 out += [_with_details(entry, ("source", "chain")) for entry in chain]
@@ -1109,9 +1131,22 @@ def _scan_std(reader: ByteReader, base: int, config: ScanConfig, memory: _Metere
                 budget.spend(rejected)  # but heap text it read in full only to reject it counts against this budget
 
 
+def _check_ranges(ranges: Sequence[Tuple[int, int]]) -> Tuple[Tuple[int, int], ...]:
+    """``ranges`` as a tuple of ``(start, end)`` int pairs (``TypeError`` for anything else)."""
+    if isinstance(ranges, (str, bytes)):
+        raise TypeError("code_ranges must be a sequence of (start, end) pairs")
+    checked = []
+    for item in ranges:
+        if not (isinstance(item, tuple) and len(item) == 2):
+            raise TypeError("code_ranges must be a sequence of (start, end) pairs")
+        checked.append((check_int(item[0], "code range start"), check_int(item[1], "code range end")))
+    return tuple(checked)
+
+
 def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None, memory: Optional[Memory] = None,
          should_cancel: Optional[Callable[[], bool]] = None,
-         pointer_range: Optional[Tuple[int, int]] = None, raw: bool = False) -> ScanOutcome:
+         pointer_range: Optional[Tuple[int, int]] = None, raw: bool = False,
+         code_ranges: Sequence[Tuple[int, int]] = ()) -> ScanOutcome:
     """Search ``data`` (mapped at ``base``) for every kind enabled in ``config``.
 
     Pointers (``UNICODE_STRING.Buffer``, heap ``std::string`` data, RTTI
@@ -1135,6 +1170,9 @@ def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None,
     ``truncated``.  With ``raw`` the results are every candidate collected,
     before overlaps are resolved and ``max_results`` applies (for a caller
     that resolves the candidates of several scans together).
+    ``code_ranges`` (``(start, end)`` address pairs) are executable memory:
+    the ShortString pass skips names there that are only x86-64 push and
+    REX prefix bytes (``UVWATAUA``).
     """
     config = config if config is not None else ScanConfig()
     if not isinstance(config, ScanConfig):
@@ -1145,6 +1183,7 @@ def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None,
         pointer_range = (1, MAX_ADDRESS + 1) if memory is not None else (max(base, 1), base + reader.size)
     elif not (isinstance(pointer_range, tuple) and len(pointer_range) == 2):
         raise TypeError("pointer_range must be a (start, end) tuple")
+    code = _check_ranges(code_ranges)
     cancel = should_cancel if should_cancel is not None else (lambda: False)
     source = _MeteredMemory(memory if memory is not None else FlatMemory(reader.data, base),
                             max(MAX_SCAN_FOLLOWED_BYTES, _FOLLOWED_FACTOR * reader.size), cancel)
@@ -1176,7 +1215,7 @@ def scan(data: BytesLike, *, base: int = 0, config: Optional[ScanConfig] = None,
             budgeted(lambda budget: _follow(source, lambda: _scan_std(reader, base, config, source, cancel, found,
                                                                       budget)))
         if config.short_strings:
-            _scan_short(reader, base, config, cancel, found)
+            _scan_short(reader, base, config, cancel, found, code)
         if config.prefixed_chains:
             budgeted(lambda budget: _scan_chains(reader, base, config, cancel, found, budget))
     except _Cancelled:

@@ -37,10 +37,12 @@ dependencies outside the standard library.
 ## Commands
 
 All commands are under **Plugins > String Recognizers**. Every address in a
-report is a link: click it to go there. Every command except `Recognize String
-at Address` and `Show Last Scan Report` does its work in a background task
-that shows its progress and can be cancelled; the dialogs (operations, file
-name, what to remove) come first.
+report is a link: click it to go there. Every command does its work in a
+background task that shows its progress and can be cancelled; the dialogs
+(operations, file name, what to remove) come first. `Recognize String at
+Address` reads the bytes at the address and asks which interpretation to use
+before its task starts; annotating the chosen string and showing the report run
+in the task.
 
 | Command | Menu path | Context | What it does |
 | --- | --- | --- | --- |
@@ -93,8 +95,8 @@ big-endian; `BSTR`, `UNICODE_STRING` and PE resources are always little-endian
 | `UNICODE_STRING` / `ANSI_STRING` | on | Every pointer-aligned position whose fields pass the checks above and whose `Buffer` points at readable text that is NUL-terminated inside `MaximumLength` (or fills it exactly), as `RtlInitUnicodeString` and `RTL_CONSTANT_STRING` leave it; `relaxedCountedStrings` drops this and the padding check for memory dumps. |
 | PE string tables | on | The `RT_STRING` resources of PE views. |
 | `BSTR` | off | Every 4-byte-aligned even byte length followed by that many bytes of plausible UTF-16LE text (any script) and a two-byte NUL, plus unaligned runs of Latin-1 UTF-16LE text preceded by their byte length. |
-| `ShortString` | off | RTTI-style names (identifiers, dotted unit names, generic instantiations such as `TList<System.Integer>`) preceded by a length byte that is not printable ASCII, so lengths 32-126 are found only through RTTI or in chains. ShortStrings have no structure beyond the length byte; random data does produce some matches. |
-| Length-prefixed chains | off | Three or more consecutive strings that each start with their length: 8-bit byte counts with UTF-8 text, or 16-bit character counts with UTF-16LE text. |
+| `ShortString` | off | RTTI-style names (identifiers, dotted unit names, generic instantiations such as `TList<System.Integer>`) preceded by a length byte that is not printable ASCII, so lengths 32-126 are found only through RTTI or in chains. ShortStrings have no structure beyond the length byte; random data does produce some matches. Names made only of the letters `A`, `P` to `W` inside executable segments are skipped: they are x86-64 push instructions and REX prefixes (`UVWATAUA`). |
+| Length-prefixed chains | off | Three or more consecutive strings that each start with their length: 8-bit byte counts with UTF-8 text, or 16-bit character counts with UTF-16LE text. A chain whose counts and text together are only printable ASCII (8-bit) or printable ASCII UTF-16LE characters (16-bit) is plain text split at characters read as counts, and is skipped. |
 | `std::string` | off | Every pointer-aligned position, for the layout and character types selected in the settings. Objects in a file image are usually not constructed yet; this is meant for memory dumps. |
 
 Every result must also look like text: at least `minLength` characters (4),

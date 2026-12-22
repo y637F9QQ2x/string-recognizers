@@ -317,6 +317,27 @@ def scan_ranges(bv: Any, include_code: bool = True) -> List[Tuple[int, int]]:
     return merged
 
 
+def code_ranges(bv: Any) -> List[Tuple[int, int]]:
+    """Executable segments of the view, sorted (empty when the view has no segment list or it fails)."""
+    try:
+        segments = list(getattr(bv, "segments", None) or [])
+        return sorted((int(s.start), int(s.end)) for s in segments
+                      if getattr(s, "executable", False) and s.end > s.start)
+    except Exception as exc:
+        log("debug", f"executable segments could not be read: {exc}")
+        return []
+
+
+#: Why a scan was capped (:attr:`ViewScan.cap_reason`), as the scan report words it.
+CAP_REASONS = {
+    "results": "more results than the maximum",
+    "kept": "more than twice the maximum results kept across windows",
+    "chars": f"more than {core_scanner.MAX_SCAN_CHARS >> 20} Mi characters of text",
+    "candidates": (f"a window collected more than {core_scanner._RAW_RESULTS_FACTOR} times the maximum candidates "
+                   f"or {core_scanner.MAX_SCAN_CHARS >> 20} Mi characters of text"),
+}
+
+
 @dataclass
 class ViewScan:
     results: List[RecognizedString]
@@ -330,6 +351,10 @@ class ViewScan:
     # A window's UNICODE_STRING / ANSI_STRING, BSTR or chain pass reached its budget for text it rejected and
     # stopped (the other passes ran).
     work_limited: bool = False
+    # Which limit capped the scan first (a CAP_REASONS key; "" when not capped).
+    cap_reason: str = ""
+    # Strings found before the results were cut to config.max_results (at least this many exist).
+    found_count: int = 0
 
     @property
     def truncated(self) -> bool:
@@ -375,14 +400,17 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
     except Exception:
         bounds = None
     found: List[RecognizedString] = []
+    code = tuple(code_ranges(bv))
     chars = 0
     done = 0
     limited = capped = full = followed = worked = False
+    reason = ""
     for start, end in ranges:
         pos = start
         while pos < end:
             if is_cancelled():
-                return ViewScan(resolve_overlaps(found), done, total, limited, capped, True, followed, worked)
+                kept_all = resolve_overlaps(found)
+                return ViewScan(kept_all, done, total, limited, capped, True, followed, worked, reason, len(kept_all))
             if done >= max_bytes:
                 limited = True
                 break
@@ -391,7 +419,8 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
             window_end = min(end, keep_end + config.max_string_bytes + _WINDOW_PREFIX)
             data = _read_window(memory, window_start, window_end - window_start)
             outcome = scan(data, base=window_start, config=config, memory=memory, should_cancel=is_cancelled,
-                           pointer_range=bounds, raw=True)
+                           pointer_range=bounds, raw=True,
+                           code_ranges=tuple(r for r in code if r[0] < window_end and r[1] > window_start))
             # A candidate belongs to the window that holds the structure it was found through.
             own = [r for r in outcome.results if pos <= result_origin(r) < keep_end]
             mine = {id(r) for r in own}
@@ -399,6 +428,8 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
             kept = [r for r in resolve_overlaps(carried + own) if id(r) in mine]
             found.extend(kept)
             chars += sum(len(r.value) for r in kept)
+            if not reason:
+                reason = "candidates" if outcome.capped else "results" if len(kept) > config.max_results else ""
             capped = capped or outcome.capped or len(kept) > config.max_results
             followed = followed or outcome.follow_limited
             worked = worked or outcome.work_limited
@@ -406,18 +437,35 @@ def scan_view(bv: Any, config: ScanConfig, ranges: Sequence[Tuple[int, int]], *,
             if progress is not None:
                 progress(done, total)
             if outcome.cancelled:
-                return ViewScan(resolve_overlaps(found), done, total, limited, capped, True, followed, worked)
+                kept_all = resolve_overlaps(found)
+                return ViewScan(kept_all, done, total, limited, capped, True, followed, worked, reason, len(kept_all))
             pos = keep_end
             if len(found) > 2 * config.max_results or chars > core_scanner.MAX_SCAN_CHARS:
+                reason = reason or ("kept" if len(found) > 2 * config.max_results else "chars")
                 capped = full = True
                 break
         if limited or full:
             break
     results = resolve_overlaps(found)
+    found_count = len(results)
     if len(results) > config.max_results:
         results = results[:config.max_results]
         capped = True
-    return ViewScan(results, done, total, limited, capped, False, followed, worked)
+        reason = reason or "results"
+    return ViewScan(results, done, total, limited, capped, False, followed, worked, reason, found_count)
+
+
+def cap_text(scan: ViewScan, max_results: int, found: int = 0) -> str:
+    """The scan report's ``Results`` line for a capped scan: the cap, the limit that stopped it and the count.
+
+    ``found`` is a count of strings found that may exceed :attr:`ViewScan.found_count` (string tables added).
+    """
+    text = f"capped at {max_results}; later strings were dropped"
+    reason = CAP_REASONS.get(scan.cap_reason)
+    if reason:
+        text += f" (stopped by: {reason})"
+    count = max(scan.found_count, found, len(scan.results))
+    return text + f"; at least {count} strings were found"
 
 
 def string_table_results(bv: Any, config: ScanConfig) -> List[RecognizedString]:
@@ -1058,10 +1106,33 @@ def apply_stack_strings(bv: Any, func: Any, strings: Sequence[StackString]) -> i
 
 def apply_stack_strings_many(bv: Any, found: Sequence[Tuple[Any, Sequence[StackString]]]) -> int:
     """:func:`apply_stack_strings` for several functions in one undo step."""
-    changed = 0
+    return annotate_stack_strings(bv, found).changed
+
+
+@dataclass
+class StackAnnotation:
+    """What :func:`annotate_stack_strings` did."""
+    changed: int = 0  # comments changed
+    functions: int = 0  # functions annotated (all of ``found`` unless cancelled)
+    cancelled: bool = False
+
+
+def annotate_stack_strings(bv: Any, found: Sequence[Tuple[Any, Sequence[StackString]]], *,
+                           progress: Optional[Callable[[int, int], None]] = None,
+                           cancelled: Optional[Callable[[], bool]] = None) -> StackAnnotation:
+    """Comment the stack strings of several functions in one undo step, function by function.
+
+    ``progress(done, total)`` is called after each function; ``cancelled`` is
+    polled before each one, and when it returns true the work stops there.
+    What was written is recorded in the annotation index either way.
+    """
+    outcome = StackAnnotation()
     remembered: List[Tuple[int, int]] = []
     with undo_group(bv):
-        for func, strings in found:
+        for index, (func, strings) in enumerate(found):
+            if cancelled is not None and cancelled():
+                outcome.cancelled = True
+                break
             lines: Dict[int, List[str]] = {}
             for item in strings:
                 lines.setdefault(item.address, []).append(stack_comment_line(item))
@@ -1070,11 +1141,14 @@ def apply_stack_strings_many(bv: Any, found: Sequence[Tuple[Any, Sequence[StackS
                 merged = merge_comment(existing, lines[address])
                 if merged != existing:
                     func.set_comment_at(address, merged)
-                    changed += 1
+                    outcome.changed += 1
                 remembered.append((func.start, address))
+            outcome.functions += 1
+            if progress is not None:
+                progress(index + 1, len(found))
     if remembered:
         _remember(bv, function=remembered)
-    return changed
+    return outcome
 
 
 def annotate_decoded(bv: Any, start: int, strings: Sequence[DecodedString], operations: str) -> int:
