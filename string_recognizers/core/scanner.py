@@ -1063,6 +1063,21 @@ def _walk_chain(reader: ByteReader, pos: int, width: int, encoding: str, units: 
     return chain, pos, judged
 
 
+def _chain_is_text(data: bytes, chain: List[RecognizedString], base: int, width: int, start: int,
+                   match_start: int, pos: int) -> bool:
+    """Whether the chain from ``start`` to ``pos`` is plain text split at characters read as counts.
+
+    8-bit: the whole span is printable ASCII.  16-bit: the span from the first unit of the printable run
+    (``match_start``) is printable ASCII UTF-16LE, so a non-text unit just before the text (the ``Flags`` = 1 of a
+    ``MESSAGE_RESOURCE_ENTRY``) does not make the text a chain; and no count in it is a tab, line feed or carriage
+    return (9, 10 and 13 are common string lengths, and rarely the character a count lands on in text)."""
+    if width == 1:
+        return _TEXT_RUNS[1].fullmatch(data, start, pos) is not None
+    if _TEXT_RUNS[2].fullmatch(data, match_start, pos) is None:
+        return False
+    return all(data[entry.start - base] >= 0x20 for entry in chain if entry.start - base >= match_start)
+
+
 def _scan_chains(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
                  out: List[RecognizedString], budget: _Budget) -> None:
     need = max(config.min_length, 1)
@@ -1081,7 +1096,7 @@ def _scan_chains(reader: ByteReader, base: int, config: ScanConfig, cancel: Call
                     continue
                 chain, pos, judged = _walk_chain(reader, start, width, encoding, units, base, config, budget)
                 if not (len(chain) >= MIN_CHAIN and any(len(entry.value) >= need for entry in chain)) or \
-                        _TEXT_RUNS[width].fullmatch(reader.data, start, pos):
+                        _chain_is_text(reader.data, chain, base, width, start, match_start, pos):
                     budget.spend(judged)
                     continue
                 out += [_with_details(entry, ("source", "chain")) for entry in chain]

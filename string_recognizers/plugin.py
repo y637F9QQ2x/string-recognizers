@@ -649,7 +649,8 @@ class ScanTask(bn.BackgroundTaskThread):
             if tables_note:
                 adapter.log("warn", f"string tables: {tables_note}")
             results = resolve_overlaps(results + list(tables.results))
-            found = len(results) + max(0, outcome.found_count - len(outcome.results))
+            # The strings the cap dropped may be table strings too: adding them would count those twice.
+            found = max(len(results), outcome.found_count)
             if len(results) > config.max_results:
                 results = results[:config.max_results]
                 outcome.capped = True
