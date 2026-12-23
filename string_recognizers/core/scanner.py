@@ -1064,18 +1064,26 @@ def _walk_chain(reader: ByteReader, pos: int, width: int, encoding: str, units: 
 
 
 def _chain_is_text(data: bytes, chain: List[RecognizedString], base: int, width: int, start: int,
-                   match_start: int, pos: int) -> bool:
+                   match_start: int, pos: int, need: int) -> bool:
     """Whether the chain from ``start`` to ``pos`` is plain text split at characters read as counts.
 
-    8-bit: the whole span is printable ASCII.  16-bit: the span from the first unit of the printable run
-    (``match_start``) is printable ASCII UTF-16LE, so a non-text unit just before the text (the ``Flags`` = 1 of a
-    ``MESSAGE_RESOURCE_ENTRY``) does not make the text a chain; and no count in it is a tab, line feed or carriage
-    return (9, 10 and 13 are common string lengths, and rarely the character a count lands on in text)."""
+    8-bit: the whole span is printable ASCII.  16-bit: the span is printable ASCII UTF-16LE (tabs and line breaks
+    included).  A first count before the printable run (``match_start``) that is too small to stand for a string
+    by itself (below ``need`` or 3, such as the ``Flags`` = 1 of a ``MESSAGE_RESOURCE_ENTRY``) is left out of the
+    span, so it does not make the text after it a chain.  Counts of 9, 10 and 13 (tab, line feed, carriage return)
+    are common string lengths: when the strings themselves contain no tab or line break, the span is text only if
+    a count is printable and none is a carriage return (text rarely has one without a line feed after it), so a
+    chain whose counts are all 9, 10 or 13 is found while a text line read from the break before it is not."""
     if width == 1:
         return _TEXT_RUNS[1].fullmatch(data, start, pos) is not None
-    if _TEXT_RUNS[2].fullmatch(data, match_start, pos) is None:
+    first = int.from_bytes(data[start:start + width], "little")
+    lo = match_start if start < match_start and first < max(need, 3) else start
+    if _TEXT_RUNS[2].fullmatch(data, lo, pos) is None:
         return False
-    return all(data[entry.start - base] >= 0x20 for entry in chain if entry.start - base >= match_start)
+    if any(control in entry.value for entry in chain for control in "\t\n\r"):
+        return True
+    counts = [data[entry.start - base] for entry in chain if entry.start - base >= lo]
+    return 13 not in counts and any(count >= 0x20 for count in counts)
 
 
 def _scan_chains(reader: ByteReader, base: int, config: ScanConfig, cancel: Callable[[], bool],
@@ -1096,7 +1104,7 @@ def _scan_chains(reader: ByteReader, base: int, config: ScanConfig, cancel: Call
                     continue
                 chain, pos, judged = _walk_chain(reader, start, width, encoding, units, base, config, budget)
                 if not (len(chain) >= MIN_CHAIN and any(len(entry.value) >= need for entry in chain)) or \
-                        _chain_is_text(reader.data, chain, base, width, start, match_start, pos):
+                        _chain_is_text(reader.data, chain, base, width, start, match_start, pos, need):
                     budget.spend(judged)
                     continue
                 out += [_with_details(entry, ("source", "chain")) for entry in chain]

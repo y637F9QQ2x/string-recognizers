@@ -1,6 +1,7 @@
 """Regression tests for review findings: the 16-bit chain text guard behind a non-text unit, 16-bit chains of
 9-, 10- and 13-character strings and the found count of a capped scan merged with PE string tables."""
 
+import random
 import struct
 
 import binaryninja as bn
@@ -79,3 +80,47 @@ def test_capped_scan_with_string_tables_does_not_count_a_string_twice(monkeypatc
     assert task.outcome.capped and [r.value for r in task.results] == texts[:2]
     results = dict(adapter.load_state(view).info)["Results"]
     assert results.endswith("at least 4 strings were found")
+
+
+# --------------------------------------------------------------------------- round 2
+
+
+WORDS = ("the of and to in is was that for on with as by at from this system file volume error data value user not "
+         "be are an or it").split()
+
+
+def multi_line_text(rng, separator):
+    lines = [" ".join(rng.choice(WORDS) for _ in range(rng.randint(3, 14))) for _ in range(rng.randint(2, 8))]
+    return separator.join(lines) + (separator if rng.random() < 0.5 else "")
+
+
+@pytest.mark.parametrize("separator", ["\r\n", "\n", "\t"])
+def test_multi_line_utf16_text_is_not_a_16_bit_chain(separator):
+    rng = random.Random(7)
+    for _ in range(300):
+        text = multi_line_text(rng, separator)
+        data = b"\x00\x00" + text.encode("utf-16-le") + b"\x00\x00"
+        assert scan(data, config=CHAINS).results == (), text
+
+
+def test_message_table_entries_with_line_breaks_are_not_16_bit_chains():
+    rng = random.Random(9)
+    for _ in range(300):
+        entries = [message_resource_entry(multi_line_text(rng, "\r\n").replace("\r\n", " ", rng.randint(0, 3))
+                                          + "\r\n") for _ in range(5)]
+        data = b"\x00" * 4 + b"".join(entries) + b"\x00" * 4
+        assert scan(data, config=CHAINS).results == ()
+
+
+@pytest.mark.parametrize("texts", [("Open", "x" * 40, "the quick brown fox jumps over the lazy dog!"),
+                                   ("File menu...", "y" * 33, "z" * 50)])
+def test_16_bit_chain_with_a_non_text_first_count_and_long_strings_is_found(texts):
+    found = scan(b"\x00\x00" + u16_chain(*texts) + b"\x00\x00", config=CHAINS).results
+    assert [(r.kind, r.value) for r in found] == [("u16-prefixed", t) for t in texts]
+
+
+# A count of 13 is a carriage return with no line feed after it: rare in text, so the span is a chain.
+@pytest.mark.parametrize("texts", [("Open file", "x" * 40, "Close file..."), ("x" * 40, "Close file...", "y" * 50)])
+def test_16_bit_chain_with_a_carriage_return_count_is_found(texts):
+    found = scan(b"\x00\x00" + u16_chain(*texts) + b"\x00\x00", config=CHAINS).results
+    assert [r.value for r in found] == list(texts)
