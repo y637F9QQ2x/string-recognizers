@@ -14,7 +14,8 @@ NUL-terminated string search does not understand:
 
 Recognized strings are annotated with comments, character arrays and structure
 types, listed in a report with clickable addresses, and rendered as strings in
-the decompiler (see [Decompiler string rendering](#decompiler-string-rendering)).
+the decompiler (see
+[Decompiler string rendering](#decompiler-string-rendering)).
 
 Everything runs locally. The plugin makes no network connections and collects
 no telemetry.
@@ -63,7 +64,7 @@ in the task.
 
 | Kind | Layout and checks |
 | --- | --- |
-| Delphi `UnicodeString` | The pointer refers to the first character. In front of it: `codePage` (UInt16) = 1200, `elemSize` (UInt16) = 2, `refCnt` (Int32), `length` (Int32, UTF-16 code units). `length` must be positive, the characters must be valid UTF-16 and a two-byte NUL must follow exactly at `length`. 32- and 64-bit literals use the same 12-byte header, as the literals of two Delphi-built Inno Setup uninstallers (32- and 64-bit; see [Development](#development)) show. |
+| Delphi `UnicodeString` | The pointer refers to the first character. In front of it: `codePage` (UInt16) = 1200, `elemSize` (UInt16) = 2, `refCnt` (Int32), `length` (Int32, UTF-16 code units). `length` must be positive, the characters must be valid UTF-16 and a two-byte NUL must follow exactly at `length`. 32- and 64-bit literals use the same 12-byte header; the two Delphi-built Inno Setup uninstallers in [Development](#development) (32- and 64-bit) were checked for this. |
 | Delphi `AnsiString` | Same header with `elemSize` = 1 and a one-byte NUL. The header's code page selects the codec (every Windows code page Python has a text codec for, UTF-7 excepted; for example 1252, 1251, 28592, 51932, 65001). The system code pages 0, 1, 2, 3 and $FFFF, and Windows code pages without a Python codec (reported with "Code page has a codec: no"), use the ANSI code page setting. Without a valid header the pre-2009 layout (`refCnt`, `length` only) is accepted for 32-bit views; 64-bit views require the header. |
 | Free Pascal (64-bit) | `CodePage` (UInt16), `ElementSize` (UInt16), 4 padding bytes, `Ref` (Int64, -1 for literals), `Len` (Int64): 24 bytes; `ElementSize` 2 with code page 1200 is a `UnicodeString`. Free Pascal before 2.7 stores only `Ref` and `Len` (16 bytes, read as an `AnsiString`). 32-bit Free Pascal uses the Delphi header above. Enabled by the `freePascal` setting (by default when the view has Free Pascal RTL symbols or the `FPC x.y.z` version string). |
 | Delphi `ShortString` | One length byte followed by that many bytes of UTF-8 (the encoding of RTTI names since Delphi 2009). |
@@ -108,7 +109,7 @@ uses), characters made of two printable ASCII bytes, or every second character
 the same Latin-1 character (an array of pointers). In a manual check on two
 Delphi-built uninstallers (not included in this repository), the scan found
 about 400 `UNICODE_STRING` / `ANSI_STRING` / `BSTR` results without these
-checks, nearly all of them noise; the checks rejected most of them.
+checks, nearly all of them noise; with the checks, a handful remained.
 
 When results overlap, the kind earlier in this order wins: Delphi
 `UnicodeString`, Delphi `AnsiString`, `UNICODE_STRING`, `ANSI_STRING`, `BSTR`,
@@ -213,8 +214,8 @@ characters; plausible strings are taken as UTF-8 first, then as UTF-16LE from
 the bytes no UTF-8 string claimed. Index-dependent decode operations count from
 the first byte of each block (see `skip` and `per_string` below).
 
-[Prior art](#prior-art) describes how Binary Ninja's own outlining shows such
-stores in HLIL.
+[Prior art](#prior-art) describes how Binary Ninja's own outlining can show
+such stores in HLIL.
 
 When analysis was skipped for a function (it is too large, or excluded by a
 setting), the command says so and offers to analyze it.
