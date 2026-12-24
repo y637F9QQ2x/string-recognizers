@@ -13,9 +13,8 @@ NUL-terminated string search does not understand:
   decoded with byte-wise operations that you supply or that the plugin detects.
 
 Recognized strings are annotated with comments, character arrays and structure
-types, listed in a report with clickable addresses, and (on Binary Ninja
-versions with the `StringRecognizer` API) rendered as strings in the
-decompiler.
+types, listed in a report with clickable addresses, and rendered as strings in
+the decompiler (see [Decompiler string rendering](#decompiler-string-rendering)).
 
 Everything runs locally. The plugin makes no network connections and collects
 no telemetry.
@@ -23,9 +22,9 @@ no telemetry.
 ## Installation
 
 Install it from the Extension Manager (`Plugins > Manage Extensions`, search
-for `String Recognizers`) once it is listed there, or clone (or unpack) this
-repository into the Binary Ninja user plugin folder (`Plugins > Open Plugin
-Folder...`) and restart Binary Ninja:
+for `String Recognizers`), or clone (or unpack) this repository into the
+Binary Ninja user plugin folder (`Plugins > Open Plugin Folder...`) and restart
+Binary Ninja:
 
 ```
 git clone https://github.com/y637F9QQ2x/string-recognizers
@@ -64,7 +63,7 @@ in the task.
 
 | Kind | Layout and checks |
 | --- | --- |
-| Delphi `UnicodeString` | The pointer refers to the first character. In front of it: `codePage` (UInt16) = 1200, `elemSize` (UInt16) = 2, `refCnt` (Int32), `length` (Int32, UTF-16 code units). `length` must be positive, the characters must be valid UTF-16 and a two-byte NUL must follow exactly at `length`. 32- and 64-bit literals use the same 12-byte header; this was checked against literals in Delphi-built executables. |
+| Delphi `UnicodeString` | The pointer refers to the first character. In front of it: `codePage` (UInt16) = 1200, `elemSize` (UInt16) = 2, `refCnt` (Int32), `length` (Int32, UTF-16 code units). `length` must be positive, the characters must be valid UTF-16 and a two-byte NUL must follow exactly at `length`. 32- and 64-bit literals use the same 12-byte header, as the literals of two Delphi-built Inno Setup uninstallers (32- and 64-bit; see [Development](#development)) show. |
 | Delphi `AnsiString` | Same header with `elemSize` = 1 and a one-byte NUL. The header's code page selects the codec (every Windows code page Python has a text codec for, UTF-7 excepted; for example 1252, 1251, 28592, 51932, 65001). The system code pages 0, 1, 2, 3 and $FFFF, and Windows code pages without a Python codec (reported with "Code page has a codec: no"), use the ANSI code page setting. Without a valid header the pre-2009 layout (`refCnt`, `length` only) is accepted for 32-bit views; 64-bit views require the header. |
 | Free Pascal (64-bit) | `CodePage` (UInt16), `ElementSize` (UInt16), 4 padding bytes, `Ref` (Int64, -1 for literals), `Len` (Int64): 24 bytes; `ElementSize` 2 with code page 1200 is a `UnicodeString`. Free Pascal before 2.7 stores only `Ref` and `Len` (16 bytes, read as an `AnsiString`). 32-bit Free Pascal uses the Delphi header above. Enabled by the `freePascal` setting (by default when the view has Free Pascal RTL symbols or the `FPC x.y.z` version string). |
 | Delphi `ShortString` | One length byte followed by that many bytes of UTF-8 (the encoding of RTTI names since Delphi 2009). |
@@ -95,7 +94,7 @@ big-endian; `BSTR`, `UNICODE_STRING` and PE resources are always little-endian
 | `UNICODE_STRING` / `ANSI_STRING` | on | Every pointer-aligned position whose fields pass the checks above and whose `Buffer` points at readable text that is NUL-terminated inside `MaximumLength` (or fills it exactly), as `RtlInitUnicodeString` and `RTL_CONSTANT_STRING` leave it; `relaxedCountedStrings` drops this and the padding check for memory dumps. |
 | PE string tables | on | The `RT_STRING` resources of PE views. |
 | `BSTR` | off | Every 4-byte-aligned even byte length followed by that many bytes of plausible UTF-16LE text (any script) and a two-byte NUL, plus unaligned runs of Latin-1 UTF-16LE text preceded by their byte length. |
-| `ShortString` | off | RTTI-style names (identifiers, dotted unit names, generic instantiations such as `TList<System.Integer>`) preceded by a length byte that is not printable ASCII, so lengths 32-126 are found only through RTTI or in chains. ShortStrings have no structure beyond the length byte; random data does produce some matches. Names made only of the letters `A`, `P` to `W` inside executable segments are skipped: they are x86-64 push instructions and REX prefixes (`UVWATAUA`). |
+| `ShortString` | off | RTTI-style names (identifiers, dotted unit names, generic instantiations such as `TList<System.Integer>`) preceded by a length byte that is not printable ASCII, so lengths 32-126 are found only through RTTI or in chains. A `ShortString` has no structure beyond the length byte, so random data produces some matches. Names made only of the letters `A`, `P` to `W` inside executable segments are skipped: they are x86-64 push instructions and REX prefixes (`UVWATAUA`). |
 | Length-prefixed chains | off | Three or more consecutive strings that each start with their length: 8-bit byte counts with UTF-8 text, or 16-bit character counts with UTF-16LE text. A chain whose counts and text together are only printable ASCII (8-bit) or printable ASCII UTF-16LE characters (16-bit) is plain text split at characters read as counts, and is skipped. For 16-bit chains a first count of 0 to 2 (or below `minLength`) just before UTF-16 text, such as the `Flags` of a message table entry, is left out of the check, so it does not make the text a chain. Counts of 9, 10 and 13 (tab, line feed, carriage return) are common string lengths: when the strings contain no tab or line break themselves, the span counts as text only if some count is printable and none is 13, so a chain whose counts are all 9, 10 or 13 is found while multi-line text is not. The bytes of such text and of a real chain are the same, so a 16-bit chain of printable ASCII text whose counts are all 9, 10 or 32 to 126 with at least one of 32 to 126 is skipped too. |
 | `std::string` | off | Every pointer-aligned position, for the layout and character types selected in the settings. Objects in a file image are usually not constructed yet; this is meant for memory dumps. |
 
@@ -107,12 +106,13 @@ not Latin (random UTF-16 data mostly mixes CJK and Hangul). Scanned `BSTR` and
 bytes at a time: CJK Extension A characters (which real text practically never
 uses), characters made of two printable ASCII bytes, or every second character
 the same Latin-1 character (an array of pointers). In a manual check on two
-Delphi-built uninstallers (not included in this repository) these checks cut
-the scan's `UNICODE_STRING` / `ANSI_STRING` / `BSTR` results from about 400
-(nearly all noise) to a handful. When results
-overlap, the kind earlier in this order wins: Delphi `UnicodeString`, Delphi
-`AnsiString`, `UNICODE_STRING`, `ANSI_STRING`, `BSTR`, `std::string`,
-`std::wstring`, `ShortString`, length-prefixed strings.
+Delphi-built uninstallers (not included in this repository), the scan found
+about 400 `UNICODE_STRING` / `ANSI_STRING` / `BSTR` results without these
+checks, nearly all of them noise; the checks rejected most of them.
+
+When results overlap, the kind earlier in this order wins: Delphi
+`UnicodeString`, Delphi `AnsiString`, `UNICODE_STRING`, `ANSI_STRING`, `BSTR`,
+`std::string`, `std::wstring`, `ShortString`, length-prefixed strings.
 
 The view is scanned in 4 MiB windows that overlap by `maxStringKiB`, so strings
 crossing a window boundary are found once. A scan stops after `maxScanMiB` and
@@ -126,24 +126,26 @@ window size, if that is more). Everything the RTTI search reads counts. For a
 `UNICODE_STRING` / `ANSI_STRING` or `std::string`, what is read counts only
 when its text goes on to the checks above, not when the buffer is rejected
 before that (not terminated, unreadable, not valid in its encoding, or holding
-a NUL character), however long it is. Real binaries stay far below the budget:
-in a check of the 30 largest DLLs in each of `System32` and `SysWOW64` of a
-Windows 11 system, with the default settings and with every scan kind and the
-memory-dump mode enabled, no 4 MiB window used more than 0.7 MiB of it. A
-window that reaches the budget follows no more pointers but still runs its
-other searches (Delphi literals, `BSTR`s, `ShortString`s, chains), and the
-report adds a `Pointers` line, separate from the `Results` line of the result
-limit. `UNICODE_STRING` / `ANSI_STRING` structures that share a buffer have it
-read and checked once (as UTF-16 text and, if that fails, as ANSI text). The
-`UNICODE_STRING` / `ANSI_STRING`, `BSTR`, chain, `std::string` and Delphi
+a NUL character), however long it is. In a check of the 30 largest DLLs in
+each of `System32` and `SysWOW64` of a Windows 11 system, with the default
+settings and with every scan kind and the memory-dump mode enabled, no 4 MiB
+window used more than 0.7 MiB of the budget. A window that reaches the budget
+follows no more pointers but still runs its other searches (Delphi literals,
+`BSTR`s, `ShortString`s, chains), and the report adds a `Pointers` line,
+separate from the `Results` line of the result limit. `UNICODE_STRING` /
+`ANSI_STRING` structures that share a buffer have it read and checked once (as
+UTF-16 text and, if that fails, as ANSI text).
+
+The `UNICODE_STRING` / `ANSI_STRING`, `BSTR`, chain, `std::string` and Delphi
 heap-string searches each also have a budget of 256 MiB per window (or 64 times
 the window size, if that is more) for text they read and decode in full but do
 not keep. A text whose first 64 bytes already hold a NUL character or are not
 valid in its encoding (and a `std::string` or Delphi heap-string text that is
 not NUL-terminated at its length) is rejected from those bytes alone and does
 not count. A search that reaches the budget stops in that window while the
-other searches still run, and the report adds a `Work` line. The report says
-when a limit was reached.
+other searches still run, and the report adds a `Work` line.
+
+The report says when a limit was reached.
 
 `Recognize String at Address` also accepts heap strings (Delphi `refCnt` >= 0),
 strings with a single character, and a cursor placed on a Delphi or Free Pascal
@@ -180,7 +182,7 @@ pointer-sized integer constants that point into a readable segment, because
 Delphi code without type information passes string literals to RTL helpers
 such as `@LStrAsg` as plain integers. The recognizer uses the view's code page
 and `minPrintableRatio` settings (re-read every two seconds) and `minLength`
-for ShortStrings; the other layouts accept single characters because their
+for `ShortString`s; the other layouts accept single characters because their
 structure is checked. Each check reads the 12 bytes in front of the address
 and the structure at it; longer reads follow only when a length field is
 plausible. Python string recognizers run for every matching constant during
@@ -211,9 +213,8 @@ characters; plausible strings are taken as UTF-8 first, then as UTF-16LE from
 the bytes no UTF-8 string claimed. Index-dependent decode operations count from
 the first byte of each block (see `skip` and `per_string` below).
 
-Binary Ninja's own outlining (`analysis.outlining.builtins`, on by default) can
-already show such stores in HLIL as `__builtin_strcpy`, `__builtin_wcscpy` or
-`__builtin_memcpy` calls; see [Prior art](#prior-art).
+[Prior art](#prior-art) describes how Binary Ninja's own outlining shows such
+stores in HLIL.
 
 When analysis was skipped for a function (it is too large, or excluded by a
 setting), the command says so and offers to analyze it.
@@ -343,30 +344,30 @@ Under **Settings > String Recognizers**:
 | `string_recognizers.scanDelphiRtti` | Scan Delphi RTTI names | `true` | Follow Delphi VMTs to their RTTI names. |
 | `string_recognizers.scanDelphiHeap` | Scan for Delphi heap strings | `false` | Also scan for Delphi heap strings (memory dumps). |
 | `string_recognizers.freePascal` | Free Pascal string layouts | `auto` | Free Pascal layouts: `auto` (RTL symbols or version string), `on`, `off`. |
-| `string_recognizers.scanWindowsStructs` | Scan for UNICODE_STRING / ANSI_STRING | `true` | Scan for `UNICODE_STRING` / `ANSI_STRING`. |
+| `string_recognizers.scanWindowsStructs` | Scan for UNICODE_STRING / ANSI_STRING | `true` | Find pointer-aligned `UNICODE_STRING` / `ANSI_STRING` structures whose `Buffer` points at readable text. |
 | `string_recognizers.relaxedCountedStrings` | Memory-dump mode for UNICODE_STRING scans | `false` | Memory-dump mode for `UNICODE_STRING` / `ANSI_STRING` scans: accept nonzero 64-bit padding and buffers without a NUL after the text. |
-| `string_recognizers.scanBstr` | Scan for BSTRs | `false` | Scan for `BSTR`s. |
-| `string_recognizers.scanShortStrings` | Scan for Delphi ShortStrings | `false` | Scan for Delphi `ShortString` names. |
-| `string_recognizers.scanPrefixedChains` | Scan for chains of length-prefixed strings | `false` | Scan for chains of length-prefixed strings. |
-| `string_recognizers.scanStringTables` | Read PE string tables | `true` | Read the `RT_STRING` resources of PE views. |
-| `string_recognizers.scanStdStrings` | Scan for std::string objects | `false` | Scan for `std::string` objects. |
+| `string_recognizers.scanBstr` | Scan for BSTRs | `false` | Find `BSTR`s and Delphi `WideString` literals: a 4-byte-aligned byte length, UTF-16LE text of any script and a two-byte NUL. |
+| `string_recognizers.scanShortStrings` | Scan for Delphi ShortStrings | `false` | Find RTTI-style names preceded by a length byte that is not printable. Noisy outside Delphi binaries; `scanDelphiRtti` finds RTTI names more reliably. |
+| `string_recognizers.scanPrefixedChains` | Scan for chains of length-prefixed strings | `false` | Find three or more consecutive strings with 8-bit byte counts (UTF-8) or 16-bit character counts (UTF-16LE). |
+| `string_recognizers.scanStringTables` | Read PE string tables | `true` | Report the strings of the `RT_STRING` resources of PE views. |
+| `string_recognizers.scanStdStrings` | Scan for std::string objects | `false` | Find `std::string` / `std::wstring` objects at pointer-aligned addresses (for memory dumps). |
 | `string_recognizers.stdStringCompiler` | std::string layout | `auto` | `std::string` layout for scans: `auto` (Windows / PE: `msvc`, Linux / ELF: `libstdc++`, macOS, iOS, FreeBSD, Android / Mach-O: `libc++`), `msvc`, `msvc-debug`, `libstdc++` (C++11 ABI, then copy-on-write), `libc++`, `libc++-alt`. |
 | `string_recognizers.stdStringCharType` | std::string character types | `char+wchar_t` | Character types for scans: `char+wchar_t` (`wchar_t` is 2 bytes on Windows / PE, 4 elsewhere), `char`, `wchar_t`, `all` (1, 2 and 4 bytes). |
 | `string_recognizers.ansiCodePage` | ANSI code page | `auto` | ANSI code page (see [Code pages](#code-pages)). |
 | `string_recognizers.oemCodePage` | OEM code page | `auto` | OEM code page for `OEM_STRING`. |
 | `string_recognizers.includeCode` | Scan executable segments | `true` | Also scan executable segments. |
-| `string_recognizers.minLength` | Minimum length | `4` | Minimum characters for scans, stack strings, decoded selections and decompiler ShortStrings. |
+| `string_recognizers.minLength` | Minimum length | `4` | Minimum characters for scans, stack strings, decoded selections and decompiler `ShortString`s. |
 | `string_recognizers.minPrintableRatio` | Minimum printable ratio | `0.9` | Minimum share of printable characters (every command and the decompiler). |
 | `string_recognizers.maxStringKiB` | Longest string (KiB) | `64` | Longest string recognized (1-16384 KiB); larger values make scans slower. |
 | `string_recognizers.maxScanMiB` | Scan limit (MiB) | `256` | A scan stops after this many MiB. |
-| `string_recognizers.addComments` | Add comments | `true` | Write comments. |
+| `string_recognizers.addComments` | Add comments | `true` | Write a `[SR]` comment line for each string (see [Annotations](#annotations)). |
 | `string_recognizers.defineDataVariables` | Define character arrays | `true` | Define character arrays and length-prefix integers. |
 | `string_recognizers.defineStructures` | Type string structures | `true` | Also type the string structures. |
 | `string_recognizers.addTags` | Tag strings | `false` | Tag each recognized string. |
 | `string_recognizers.showReport` | Show report | `true` | Show a Markdown report after each command. |
 | `string_recognizers.hlilRecognizer` | Recognize strings in decompiled code | `true` | Render recognized strings in the decompiler. |
 | `string_recognizers.hlilIntegerConstants` | Recognize integer constants in decompiled code | `true` | Also render pointer-sized integer constants that point at a string. |
-| `string_recognizers.hlilShortStrings` | Recognize ShortStrings in decompiled code | `false` | Also render `ShortString`s in the decompiler. |
+| `string_recognizers.hlilShortStrings` | Recognize ShortStrings in decompiled code | `false` | Also render constant pointers to plausible Delphi `ShortString`s in HLIL. |
 
 ## Limitations
 
@@ -505,7 +506,7 @@ python -m coverage report
 | Environment variable | Effect |
 | --- | --- |
 | `BN_PYTHON_API` | Directory that contains the `binaryninja` Python package of the installation `tests/test_fake_api_conformance.py` compares the stand-in with (default: the usual installation folders; the test is skipped when none is found, as on CI). |
-| `STRING_RECOGNIZERS_PERF` | Set to any non-empty value to also check the wall-clock budgets of the bounded-work tests (30 seconds each). They are off by default because shared CI runners are much slower; the tests still do their work and check the work caps either way. |
+| `STRING_RECOGNIZERS_PERF` | Set to any non-empty value to also check the wall-clock budgets of the bounded-work tests (30 seconds each). They are off by default because a fixed 30-second budget fails on shared CI runners, which are slower than a development machine; the tests still do their work and check the work caps either way. |
 
 ## License
 
